@@ -39,6 +39,7 @@ const LeadSchema = new mongoose_1.Schema({
     fullName: { type: String, trim: true },
     email: { type: String, lowercase: true, trim: true, index: true },
     phone: { type: String, trim: true, index: true },
+    whatsappLid: { type: String, trim: true, default: null, index: true },
     phoneVerified: { type: Boolean, default: false },
     source: { type: String, default: "facebook", index: true },
     formId: { type: String, default: null },

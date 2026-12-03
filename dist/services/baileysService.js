@@ -43,6 +43,8 @@ exports.isSpamFlood = isSpamFlood;
 exports.resolveTenantId = resolveTenantId;
 exports.getAuthFolderForTenant = getAuthFolderForTenant;
 exports.extractMessageText = extractMessageText;
+exports.isLidJid = isLidJid;
+exports.cleanJid = cleanJid;
 exports.normalizePhone = normalizePhone;
 exports.toJid = toJid;
 exports.startWhatsApp = startWhatsApp;
@@ -150,7 +152,34 @@ function extractMessageText(message) {
             const mapsUrl = (lat != null && lng != null) ? `https://maps.google.com/?q=${lat},${lng}` : '';
             locationText = `📍 [Shared Live Location: ${caption ? `${caption} ` : ''}${mapsUrl ? `(${mapsUrl})` : ''} - Lat: ${lat}, Lng: ${lng}]`.trim();
         }
+        // Support incoming contact cards (vCard)
+        let contactText;
+        const parseVcardPhone = (vcard) => {
+            if (!vcard)
+                return '';
+            const waidMatch = vcard.match(/waid=(\d+)/i);
+            if (waidMatch?.[1])
+                return waidMatch[1];
+            const telMatch = vcard.match(/TEL[^:]*:([^\r\n]+)/i);
+            return telMatch?.[1]?.trim() || '';
+        };
+        if (m.contactMessage) {
+            const cName = m.contactMessage.displayName ? String(m.contactMessage.displayName).trim() : '';
+            const cPhone = parseVcardPhone(m.contactMessage.vcard);
+            if (cPhone || cName) {
+                contactText = `[Shared Contact: ${cName || 'Contact'}${cPhone ? ` (${cPhone})` : ''}]`;
+            }
+        }
+        else if (m.contactsArrayMessage?.contacts?.length) {
+            const first = m.contactsArrayMessage.contacts[0];
+            const cName = first?.displayName ? String(first.displayName).trim() : '';
+            const cPhone = parseVcardPhone(first?.vcard);
+            if (cPhone || cName) {
+                contactText = `[Shared Contact: ${cName || 'Contact'}${cPhone ? ` (${cPhone})` : ''}]`;
+            }
+        }
         const raw = locationText ||
+            contactText ||
             interactiveReply ||
             m.conversation ||
             m.extendedTextMessage?.text ||
@@ -177,8 +206,25 @@ function extractMessageText(message) {
         return undefined;
     }
 }
+function isLidJid(raw) {
+    return typeof raw === 'string' && raw.trim().toLowerCase().endsWith('@lid');
+}
+function cleanJid(jid) {
+    if (!jid)
+        return '';
+    const trimmed = jid.trim();
+    const atIdx = trimmed.indexOf('@');
+    if (atIdx === -1)
+        return trimmed;
+    const userPart = trimmed.slice(0, atIdx).split(':')[0];
+    const domainPart = trimmed.slice(atIdx);
+    return `${userPart}${domainPart}`;
+}
 function normalizePhone(raw) {
     if (!raw)
+        return '';
+    // Never treat a WhatsApp privacy LID (@lid) as a phone number
+    if (raw.toString().toLowerCase().includes('@lid'))
         return '';
     const cleanPart = raw.toString().trim().split('@')[0].split(':')[0];
     let digits = cleanPart.replace(/\D/g, '');
@@ -193,7 +239,11 @@ function normalizePhone(raw) {
 function toJid(phone) {
     if (!phone)
         return '';
-    const digits = normalizePhone(phone);
+    const trimmed = phone.trim();
+    if (isLidJid(trimmed)) {
+        return cleanJid(trimmed);
+    }
+    const digits = normalizePhone(trimmed);
     if (!digits || digits.length < 10 || /^0+$/.test(digits))
         return '';
     return `${digits}@s.whatsapp.net`;
@@ -208,10 +258,32 @@ function extractPhoneJid(key) {
     const part = key.participant || '';
     for (const jid of [rJid, altJid, partAlt, part]) {
         if (typeof jid === 'string' && jid.endsWith('@s.whatsapp.net')) {
-            return jid;
+            return cleanJid(jid);
         }
     }
-    return altJid || rJid || '';
+    return cleanJid(altJid || rJid || '');
+}
+async function resolvePhoneJid(sock, key) {
+    const direct = extractPhoneJid(key);
+    if (direct && !isLidJid(direct)) {
+        return direct;
+    }
+    const lidCandidates = [key?.remoteJid, key?.remoteJidAlt, key?.participantAlt, key?.participant]
+        .filter((j) => typeof j === 'string' && isLidJid(j))
+        .map(cleanJid);
+    for (const lidJid of lidCandidates) {
+        try {
+            const pnJid = await sock.signalRepository?.lidMapping?.getPNForLID(lidJid);
+            if (pnJid && typeof pnJid === 'string') {
+                const cleaned = cleanJid(pnJid);
+                if (cleaned.endsWith('@s.whatsapp.net') || /^\d{10,15}(?:@|$)/.test(cleaned)) {
+                    return cleaned.includes('@') ? cleaned : `${cleaned}@s.whatsapp.net`;
+                }
+            }
+        }
+        catch { }
+    }
+    return direct;
 }
 /**
  * Initializes and starts WhatsApp socket specifically for a given tenant.
@@ -332,7 +404,7 @@ async function startWhatsApp(tenantIdInput) {
         });
         sock.ev.on('creds.update', saveCreds);
         // Incoming messages
-        sock.ev.on('messages.upsert', ({ messages }) => {
+        sock.ev.on('messages.upsert', async ({ messages }) => {
             for (const msg of messages) {
                 try {
                     if (!msg.message || msg.key.fromMe)
@@ -344,7 +416,7 @@ async function startWhatsApp(tenantIdInput) {
                         remoteJid.includes('newsletter')) {
                         continue;
                     }
-                    const phoneJid = extractPhoneJid(msg.key);
+                    const phoneJid = await resolvePhoneJid(sock, msg.key);
                     if (!phoneJid)
                         continue;
                     // Security: Block message flooding (DoS attack prevention)
@@ -362,11 +434,11 @@ async function startWhatsApp(tenantIdInput) {
             }
         });
         // Message status updates: 3 = Delivered (double tick), 4/5 = Read (blue ticks)
-        sock.ev.on('messages.update', updates => {
+        sock.ev.on('messages.update', async (updates) => {
             for (const u of updates) {
                 if (!u.key?.id)
                     continue;
-                const phoneJid = extractPhoneJid(u.key);
+                const phoneJid = await resolvePhoneJid(sock, u.key);
                 const statusVal = u.update?.status;
                 const isRead = statusVal === 4 ||
                     statusVal === 5 ||
@@ -386,11 +458,13 @@ async function startWhatsApp(tenantIdInput) {
             }
         });
         // Message receipts update: catches read receipts / blue ticks from all WhatsApp client types
-        sock.ev.on('message-receipt.update', receipts => {
+        sock.ev.on('message-receipt.update', async (receipts) => {
             for (const r of receipts) {
                 if (!r.key?.id)
                     continue;
-                const phoneJid = r.receipt?.userJid || extractPhoneJid(r.key);
+                const phoneJid = r.receipt?.userJid
+                    ? (isLidJid(r.receipt.userJid) ? await resolvePhoneJid(sock, { ...r.key, remoteJid: r.receipt.userJid }) : cleanJid(r.receipt.userJid))
+                    : await resolvePhoneJid(sock, r.key);
                 if (r.receipt?.readTimestamp) {
                     console.log(`[Baileys][${tenantId}] 👁️ [Receipt] Message READ by ${phoneJid} (ID: ${r.key.id})`);
                     messageReadHandler?.(phoneJid, r.key.id, tenantId);

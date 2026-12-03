@@ -4,6 +4,7 @@ export interface ILead extends Document {
   fullName?: string;
   email?: string | null;
   phone?: string | null;
+  whatsappLid?: string | null;
   phoneVerified?: boolean;
   source?: string;
   formId?: string | null;
@@ -50,6 +51,7 @@ const LeadSchema = new Schema<ILead>(
     fullName: { type: String, trim: true },
     email: { type: String, lowercase: true, trim: true, index: true },
     phone: { type: String, trim: true, index: true },
+    whatsappLid: { type: String, trim: true, default: null, index: true },
     phoneVerified: { type: Boolean, default: false },
     source: { type: String, default: "facebook", index: true },
     formId: { type: String, default: null },

@@ -120,57 +120,78 @@ function calculateInterest(attemptCount, isCompleted = false, hasCampaignContext
         return 'hot';
     return 'warm';
 }
-// Normalizes and searches lead across all common phone formats + ConversationState mapping
-async function findLeadByPhone(rawPhone, tenantId) {
-    const norm = (0, baileysService_1.normalizePhone)(rawPhone);
-    if (!norm)
+// Normalizes and searches lead across all common phone formats + whatsappLid + ConversationState mapping
+async function findLeadByPhone(rawPhone, tenantId, lidJid) {
+    const cleanLid = lidJid && (0, baileysService_1.isLidJid)(lidJid) ? (0, baileysService_1.cleanJid)(lidJid) : ((0, baileysService_1.isLidJid)(rawPhone) ? (0, baileysService_1.cleanJid)(rawPhone) : '');
+    const norm = (0, baileysService_1.isLidJid)(rawPhone) ? '' : (0, baileysService_1.normalizePhone)(rawPhone);
+    if (!norm && !cleanLid)
         return null;
-    const last10 = norm.slice(-10);
-    const phoneQuery = {
-        $or: [
-            { phone: norm },
-            { phone: `+${norm}` },
-            { phone: last10 },
-            { phone: `+91${last10}` },
-            { phone: `91${last10}` },
-            { phone: `0${last10}` },
-            { phone: { $regex: last10 } },
-        ],
-    };
-    if (tenantId) {
-        phoneQuery.tenantId = tenantId;
+    if (norm) {
+        const last10 = norm.slice(-10);
+        const phoneQuery = {
+            $or: [
+                { phone: norm },
+                { phone: `+${norm}` },
+                { phone: last10 },
+                { phone: `+91${last10}` },
+                { phone: `91${last10}` },
+                { phone: `0${last10}` },
+                { phone: { $regex: last10 } },
+            ],
+        };
+        if (tenantId) {
+            phoneQuery.tenantId = tenantId;
+        }
+        // 1. Direct phone matches with exact or regex on last 10 digits
+        let lead = await lead_model_1.default.findOne(phoneQuery).sort({ updatedAt: -1 });
+        if (lead)
+            return lead;
     }
-    // 1. Direct phone matches with exact or regex on last 10 digits
-    let lead = await lead_model_1.default.findOne(phoneQuery).sort({ updatedAt: -1 });
-    if (lead)
-        return lead;
-    // 2. Check ConversationState for mapped leadId (handles WhatsApp privacy @lid or alternative JIDs)
-    const convQuery = {
-        $or: [{ phone: norm }, { phone: rawPhone }],
-    };
-    if (tenantId) {
-        convQuery.tenantId = tenantId;
+    // 2. Check Lead by whatsappLid if available
+    if (cleanLid) {
+        const lidQuery = { whatsappLid: cleanLid };
+        if (tenantId)
+            lidQuery.tenantId = tenantId;
+        const lidLead = await lead_model_1.default.findOne(lidQuery).sort({ updatedAt: -1 });
+        if (lidLead)
+            return lidLead;
     }
-    const conv = await conversationState_model_1.default.findOne(convQuery).sort({ updatedAt: -1 }).populate('leadId');
-    if (conv && conv.leadId) {
-        return conv.leadId;
+    // 3. Check ConversationState for mapped leadId (handles WhatsApp privacy @lid or alternative JIDs)
+    const convOr = [];
+    if (norm)
+        convOr.push({ phone: norm });
+    if (rawPhone)
+        convOr.push({ phone: rawPhone });
+    if (cleanLid) {
+        convOr.push({ whatsappLid: cleanLid });
+        convOr.push({ phone: cleanLid });
     }
-    if (conv && conv.leadId) {
-        return conv.leadId;
+    if (convOr.length > 0) {
+        const convQuery = { $or: convOr };
+        if (tenantId) {
+            convQuery.tenantId = tenantId;
+        }
+        const conv = await conversationState_model_1.default.findOne(convQuery).sort({ updatedAt: -1 }).populate('leadId');
+        if (conv && conv.leadId && typeof conv.leadId === 'object' && '_id' in conv.leadId) {
+            return conv.leadId;
+        }
     }
-    // 3. Check Campaign recipient history
-    const camp = await campaign_model_1.default.findOne({
-        $or: [
-            { 'recipientStatuses.phone': norm },
-            { 'recipientStatuses.phone': { $regex: last10 } },
-        ],
-    }).lean();
-    if (camp) {
-        const rec = camp.recipientStatuses.find((r) => r.phone && ((0, baileysService_1.normalizePhone)(r.phone) === norm || r.phone.includes(last10)));
-        if (rec?.leadId) {
-            const campLead = await lead_model_1.default.findById(rec.leadId);
-            if (campLead)
-                return campLead;
+    // 4. Check Campaign recipient history (only when we have a real phone)
+    if (norm) {
+        const last10 = norm.slice(-10);
+        const camp = await campaign_model_1.default.findOne({
+            $or: [
+                { 'recipientStatuses.phone': norm },
+                { 'recipientStatuses.phone': { $regex: last10 } },
+            ],
+        }).lean();
+        if (camp) {
+            const rec = camp.recipientStatuses.find((r) => r.phone && ((0, baileysService_1.normalizePhone)(r.phone) === norm || r.phone.includes(last10)));
+            if (rec?.leadId) {
+                const campLead = await lead_model_1.default.findById(rec.leadId);
+                if (campLead)
+                    return campLead;
+            }
         }
     }
     return null;
@@ -511,18 +532,20 @@ function registerChatbot() {
                     }
                 }
             }
-            if (!targetPhone && fromJid) {
+            if (!targetPhone && fromJid && !(0, baileysService_1.isLidJid)(fromJid)) {
                 targetPhone = (0, baileysService_1.normalizePhone)(fromJid);
             }
             const resolvedTenantId = (tenantId && tenantId !== 'master') ? tenantId : undefined;
-            if (!lead && targetPhone) {
-                lead = await findLeadByPhone(targetPhone, resolvedTenantId);
+            const lidFromStatus = (0, baileysService_1.isLidJid)(fromJid) ? (0, baileysService_1.cleanJid)(fromJid) : undefined;
+            if (!lead && (targetPhone || lidFromStatus)) {
+                lead = await findLeadByPhone(targetPhone || fromJid, resolvedTenantId, lidFromStatus);
             }
-            if (!targetPhone) {
-                console.warn(`[Chatbot] Could not determine target phone number for status: ${status}`);
+            if (!targetPhone && !lead) {
+                console.warn(`[Chatbot] Could not determine real phone number for status: ${status} (JID: ${fromJid})`);
                 return;
             }
-            if (!lead) {
+            const convTarget = targetPhone || lidFromStatus || '';
+            if (!lead && targetPhone) {
                 if (resolvedTenantId) {
                     try {
                         const { canTenantAddLeads, checkAndSendLeadLimitNotification } = await Promise.resolve().then(() => __importStar(require("./tenantLimitService")));
@@ -549,33 +572,33 @@ function registerChatbot() {
                     }).catch(() => { });
                 }
             }
-            await conversationState_model_1.default.updateMany({ $or: [{ phone: targetPhone }, { leadId: lead._id }] }, { $set: { deliveryStatus: status, lastActiveAt: new Date() } }).catch(() => { });
+            await conversationState_model_1.default.updateMany({ $or: [...(convTarget ? [{ phone: convTarget }] : []), ...(lidFromStatus ? [{ whatsappLid: lidFromStatus }] : []), { leadId: lead._id }] }, { $set: { deliveryStatus: status, lastActiveAt: new Date() } }).catch(() => { });
             // ── When message is READ (Blue ticks) ──
             // "user ke read pe mera next msg chla jaye buttons ke sath"
-            if (status === 'read') {
+            if (status === 'read' && convTarget) {
                 if (!lead.interestLevel) {
                     await lead_model_1.default.findByIdAndUpdate(lead._id, { interestLevel: 'cold' });
                 }
-                const debounceKey = `${targetPhone}_${waMessageId || 'read'}`;
-                const lastTrigger = readTriggerDebounce.get(debounceKey) || readTriggerDebounce.get(targetPhone) || 0;
+                const debounceKey = `${convTarget}_${waMessageId || 'read'}`;
+                const lastTrigger = readTriggerDebounce.get(debounceKey) || readTriggerDebounce.get(convTarget) || 0;
                 if (Date.now() - lastTrigger < 45000) {
-                    console.log(`[Chatbot] Read trigger already fired recently for ${targetPhone}. Skipping duplicate.`);
+                    console.log(`[Chatbot] Read trigger already fired recently for ${convTarget}. Skipping duplicate.`);
                     return;
                 }
                 readTriggerDebounce.set(debounceKey, Date.now());
-                readTriggerDebounce.set(targetPhone, Date.now());
+                readTriggerDebounce.set(convTarget, Date.now());
                 // Check active conversation state
                 const existingConv = await conversationState_model_1.default.findOne({
-                    $or: [{ phone: targetPhone }, { leadId: lead._id }],
+                    $or: [{ phone: convTarget }, ...(lidFromStatus ? [{ whatsappLid: lidFromStatus }] : []), { leadId: lead._id }],
                 }).sort({ updatedAt: -1 });
                 // If lead has ever engaged in conversation, do NOT trigger duplicate welcome messages!
                 if (existingConv && (existingConv.attemptCount > 0 || (existingConv.answers && existingConv.answers.length > 0) || existingConv.currentStep === 'completed')) {
-                    console.log(`[Chatbot] Lead ${targetPhone} has already engaged in conversation. Skipping duplicate read trigger.`);
+                    console.log(`[Chatbot] Lead ${convTarget} has already engaged in conversation. Skipping duplicate read trigger.`);
                     return;
                 }
-                console.log(`[Chatbot] Lead ${targetPhone} READ campaign message. Triggering first welcome in ${READ_TRIGGER_DELAY_MS}ms...`);
+                console.log(`[Chatbot] Lead ${convTarget} READ campaign message. Triggering first welcome in ${READ_TRIGGER_DELAY_MS}ms...`);
                 setTimeout(async () => {
-                    await sendReadWelcomeWithButtons(targetPhone, lead);
+                    await sendReadWelcomeWithButtons(convTarget, lead);
                 }, READ_TRIGGER_DELAY_MS);
             }
         }
@@ -586,19 +609,21 @@ function registerChatbot() {
     // 2. Trigger on Incoming User Messages (Tenant Isolated)
     (0, baileysService_1.onIncomingMessage)(async (fromJid, text, _raw, tenantId) => {
         try {
-            const normPhone = (0, baileysService_1.normalizePhone)(fromJid);
-            if (!normPhone)
+            const rawRemoteJid = _raw?.key?.remoteJid || '';
+            const lidJid = (0, baileysService_1.isLidJid)(rawRemoteJid)
+                ? (0, baileysService_1.cleanJid)(rawRemoteJid)
+                : ((0, baileysService_1.isLidJid)(fromJid) ? (0, baileysService_1.cleanJid)(fromJid) : undefined);
+            const normPhone = (0, baileysService_1.isLidJid)(fromJid) ? '' : (0, baileysService_1.normalizePhone)(fromJid);
+            const chatKey = normPhone || ((0, baileysService_1.isLidJid)(fromJid) ? (0, baileysService_1.cleanJid)(fromJid) : '');
+            if (!chatKey)
                 return;
-            if (isFlooding(normPhone)) {
-                console.warn(`[Security Alert] Throttled incoming message from WhatsApp number ${normPhone} due to rapid message flooding.`);
+            if (isFlooding(chatKey)) {
+                console.warn(`[Security Alert] Throttled incoming message from WhatsApp ${chatKey} due to rapid message flooding.`);
                 return;
             }
-            console.log(`[Chatbot][${tenantId || 'master'}] Incoming message from ${normPhone}: "${text ?? ''}"`);
+            console.log(`[Chatbot][${tenantId || 'master'}] Incoming message from ${chatKey}${lidJid ? ` (LID: ${lidJid})` : ''}: "${text ?? ''}"`);
             const resolvedTenantId = (tenantId && tenantId !== 'master') ? tenantId : undefined;
-            let lead = await findLeadByPhone(normPhone, resolvedTenantId);
-            if (!lead && fromJid) {
-                lead = await findLeadByPhone(fromJid, resolvedTenantId);
-            }
+            let lead = await findLeadByPhone(normPhone || chatKey, resolvedTenantId, lidJid);
             if (!lead) {
                 if (resolvedTenantId) {
                     try {
@@ -612,10 +637,11 @@ function registerChatbot() {
                     }
                     catch { }
                 }
-                console.log(`[Chatbot][${tenantId || 'master'}] Number ${normPhone} is not registered in CRM. Creating active lead...`);
+                console.log(`[Chatbot][${tenantId || 'master'}] ${normPhone ? `Number ${normPhone}` : `LID ${lidJid}`} is not registered in CRM. Creating active lead...`);
                 lead = await lead_model_1.default.create({
-                    fullName: `WhatsApp Lead (${normPhone.slice(-4)})`,
-                    phone: normPhone,
+                    fullName: normPhone ? `WhatsApp Lead (${normPhone.slice(-4)})` : 'WhatsApp Lead',
+                    phone: normPhone || null,
+                    whatsappLid: lidJid || null,
                     source: 'whatsapp',
                     status: 'interested',
                     interestLevel: 'hot',
@@ -627,17 +653,27 @@ function registerChatbot() {
                     }).catch(() => { });
                 }
             }
-            // 🎯 GUARANTEED IMMEDIATE HOT UPGRADE in Lead document!
-            await lead_model_1.default.findByIdAndUpdate(lead._id, {
-                $set: {
-                    interestLevel: 'hot',
-                    status: 'interested',
-                    updatedAt: new Date(),
-                },
-            });
+            // 🎯 GUARANTEED IMMEDIATE HOT UPGRADE + Backfill real phone / whatsappLid if missing
+            const leadSetUpdates = {
+                interestLevel: 'hot',
+                status: 'interested',
+                updatedAt: new Date(),
+            };
+            if (lidJid && !lead.whatsappLid) {
+                leadSetUpdates.whatsappLid = lidJid;
+            }
+            if (normPhone && !lead.phone) {
+                leadSetUpdates.phone = normPhone;
+                if (!lead.fullName || lead.fullName === 'WhatsApp Lead') {
+                    leadSetUpdates.fullName = `WhatsApp Lead (${normPhone.slice(-4)})`;
+                }
+            }
+            lead = (await lead_model_1.default.findByIdAndUpdate(lead._id, { $set: leadSetUpdates }, { new: true })) || lead;
             // Ensure ConversationState is in free conversational mode (currentStep: 'completed')
-            await conversationState_model_1.default.findOneAndUpdate({ $or: [{ phone: normPhone }, { leadId: lead._id }] }, {
+            await conversationState_model_1.default.findOneAndUpdate({ $or: [{ phone: chatKey }, ...(lidJid ? [{ whatsappLid: lidJid }] : []), { leadId: lead._id }] }, {
                 $set: {
+                    phone: chatKey,
+                    ...(lidJid ? { whatsappLid: lidJid } : {}),
                     deliveryStatus: 'replied',
                     lastMessageFromUser: text,
                     lastMessageAt: new Date(),
@@ -648,52 +684,52 @@ function registerChatbot() {
                 $setOnInsert: { startedAt: new Date() },
             }, { upsert: true, new: true }).catch(() => { });
             // ── Per-Phone 3-Second Debounce Protection ──
-            if (processingPhones.has(normPhone)) {
-                console.log(`[Chatbot] Already processing reply for ${normPhone}. Buffering message...`);
+            if (processingPhones.has(chatKey)) {
+                console.log(`[Chatbot] Already processing reply for ${chatKey}. Buffering message...`);
             }
-            const existing = debounceMap.get(normPhone);
+            const existing = debounceMap.get(chatKey);
             if (existing) {
                 clearTimeout(existing.timer);
                 if (text)
                     existing.texts.push(text);
                 existing.timer = setTimeout(async () => {
-                    const entry = debounceMap.get(normPhone);
-                    debounceMap.delete(normPhone);
+                    const entry = debounceMap.get(chatKey);
+                    debounceMap.delete(chatKey);
                     if (!entry || entry.texts.length === 0)
                         return;
-                    processingPhones.add(normPhone);
+                    processingPhones.add(chatKey);
                     try {
                         const combinedText = entry.texts.join('. ');
-                        await handleUserInteraction(normPhone, combinedText, entry.lead);
+                        await handleUserInteraction(chatKey, combinedText, entry.lead);
                     }
                     catch (err) {
                         console.error('[Chatbot] Error processing debounced interaction:', err.message || err);
                     }
                     finally {
-                        processingPhones.delete(normPhone);
+                        processingPhones.delete(chatKey);
                     }
                 }, 3000);
             }
             else {
                 const texts = text ? [text] : [];
                 const timer = setTimeout(async () => {
-                    const entry = debounceMap.get(normPhone);
-                    debounceMap.delete(normPhone);
+                    const entry = debounceMap.get(chatKey);
+                    debounceMap.delete(chatKey);
                     if (!entry || entry.texts.length === 0)
                         return;
-                    processingPhones.add(normPhone);
+                    processingPhones.add(chatKey);
                     try {
                         const combinedText = entry.texts.join('. ');
-                        await handleUserInteraction(normPhone, combinedText, entry.lead);
+                        await handleUserInteraction(chatKey, combinedText, entry.lead);
                     }
                     catch (err) {
                         console.error('[Chatbot] Error processing debounced interaction:', err.message || err);
                     }
                     finally {
-                        processingPhones.delete(normPhone);
+                        processingPhones.delete(chatKey);
                     }
                 }, 3000);
-                debounceMap.set(normPhone, { texts, timer, lead, phone: normPhone });
+                debounceMap.set(chatKey, { texts, timer, lead, phone: chatKey });
             }
         }
         catch (err) {

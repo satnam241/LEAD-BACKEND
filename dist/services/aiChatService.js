@@ -38,6 +38,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.CONTACT_NUMBER_KEYWORDS = void 0;
 exports.isContactNumberRequest = isContactNumberRequest;
+exports.extractSharedContactInfo = extractSharedContactInfo;
 exports.isHandoffRequested = isHandoffRequested;
 exports.getSalesContactPhone = getSalesContactPhone;
 exports.formatDisplayPhone = formatDisplayPhone;
@@ -66,6 +67,9 @@ exports.CONTACT_NUMBER_KEYWORDS = [
     'sales number',
     'sales team number',
     'sales contact',
+    'advisory number',
+    'advisory team number',
+    'advisory contact',
     'phone number',
     'mobile number',
     'calling number',
@@ -95,16 +99,24 @@ exports.CONTACT_NUMBER_KEYWORDS = [
     'नंबर बताओ',
     'फोन नंबर',
 ];
+function matchesKeywordSafely(text, kw) {
+    if (!text || !kw)
+        return false;
+    // Use substring match for non-ASCII scripts (e.g. Hindi/Devanagari), word-boundary match for ASCII
+    if (/[^\x00-\x7F]/.test(kw)) {
+        return text.toLowerCase().includes(kw.toLowerCase());
+    }
+    const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(text);
+}
 function isContactNumberRequest(text) {
     if (!text)
         return false;
-    const lower = text.toLowerCase();
-    return exports.CONTACT_NUMBER_KEYWORDS.some(kw => lower.includes(kw));
+    return exports.CONTACT_NUMBER_KEYWORDS.some(kw => matchesKeywordSafely(text, kw));
 }
 const HANDOFF_KEYWORDS = [
     'agent',
     'human',
-    'person',
     'call me',
     'callback',
     'call back',
@@ -122,13 +134,19 @@ const HANDOFF_KEYWORDS = [
     'representative',
     'manager',
     'baat karni',
+    'baat karna',
     'phone lagao',
     'contact number',
     'insan se baat',
-    'calling',
+    'talk to someone',
+    'speak to someone',
+    'speak with someone',
     'sales number',
     'sales team number',
     'sales contact',
+    'advisory number',
+    'advisory team number',
+    'advisory contact',
     'office number',
     'apna number',
     'number do',
@@ -150,11 +168,65 @@ const HANDOFF_KEYWORDS = [
     'एजेंट',
     'नंबर दो',
 ];
+/**
+ * Extracts alternate / referral contact info when a user shares a contact card
+ * or pastes text like "Contact Person:\nMohsin\n+91 81697 44280".
+ */
+function extractSharedContactInfo(text) {
+    if (!text)
+        return null;
+    // 1. Native WhatsApp vCard formatted by baileysService
+    const vcardMatch = text.match(/\[Shared Contact:\s*([^(\]]+?)(?:\s*\(([^)]+)\))?\]/i);
+    if (vcardMatch) {
+        const rawPhone = (vcardMatch[2] || '').trim();
+        const digits = rawPhone.replace(/\D/g, '');
+        if (digits.length >= 10 && !digits.endsWith('9855869999')) {
+            const name = vcardMatch[1]?.trim();
+            return { name: name && name !== 'Contact' ? name : undefined, phone: formatDisplayPhone(rawPhone) };
+        }
+    }
+    // Do not treat queries asking for OUR number as shared customer contacts
+    if (isContactNumberRequest(text))
+        return null;
+    // 2. Pasted contact block or phone number in text (e.g. "Contact Person:\nMohsin\n+91 81697 44280")
+    const phoneMatches = text.match(/(?:\+?\d[\d\s().-]{8,16}\d)/g) || [];
+    for (const candidate of phoneMatches) {
+        const digits = candidate.replace(/\D/g, '');
+        if (digits.length >= 10 && digits.length <= 13 && !digits.endsWith('9855869999')) {
+            let name;
+            const personLabelMatch = text.match(/(?:contact\s*person|name|alternate\s*name|refer(?:ral)?\s*name)\s*[:\-]\s*([^\r\n\d+]{2,40})/i);
+            if (personLabelMatch?.[1]) {
+                name = personLabelMatch[1].trim();
+            }
+            else {
+                // Check line right before the phone number if it looks like a short person name
+                const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+                const phoneLineIdx = lines.findIndex(l => l.includes(candidate.trim()));
+                if (phoneLineIdx > 0) {
+                    const prevLine = lines[phoneLineIdx - 1];
+                    if (prevLine.length >= 2 &&
+                        prevLine.length <= 40 &&
+                        !/[:\d]/.test(prevLine) &&
+                        !/^(hi|hello|hey|ok|okay|yes|no|call|please)$/i.test(prevLine)) {
+                        name = prevLine;
+                    }
+                }
+            }
+            return { name, phone: formatDisplayPhone(candidate) };
+        }
+    }
+    return null;
+}
 function isHandoffRequested(text) {
     if (!text)
         return false;
-    const lower = text.toLowerCase();
-    return HANDOFF_KEYWORDS.some(kw => lower.includes(kw));
+    // Shared contact cards / alternate numbers should not trigger false callback replies
+    // unless the user also explicitly asks for a call/agent/our number
+    const sharedContact = extractSharedContactInfo(text);
+    if (sharedContact && !/(call\s*me|callback|call\s*back|call\s*karo|phone\s*karo|call\s*kijiye|agent|human|representative)/i.test(text) && !isContactNumberRequest(text)) {
+        return false;
+    }
+    return HANDOFF_KEYWORDS.some(kw => matchesKeywordSafely(text, kw));
 }
 /**
  * Resolves the official advisory team contact phone.
@@ -686,7 +758,7 @@ async function generateReply(phone, text, lead, projectId, contextNote) {
     if (tenantId)
         convFilter.tenantId = tenantId;
     const [convState, recentMessages] = await Promise.all([
-        conversationState_model_1.default.findOne(convFilter).select('preferredLanguage').lean(),
+        conversationState_model_1.default.findOne(convFilter).select('preferredLanguage needsAgent lastHandoffAt').lean(),
         conversationMessage_model_1.default.find(convFilter).sort({ createdAt: -1 }).limit(10).lean(),
     ]);
     // Determine if the assistant has EVER replied before in this conversation
@@ -731,6 +803,28 @@ async function generateReply(phone, text, lead, projectId, contextNote) {
         detectedIntent = 'shared_location';
         sharedLocationNote = `USER ACTION COMPLETED: The customer has shared their pinned or live location on WhatsApp (${text}).
 INSTRUCTION FOR AI: Thank the customer warmly for sharing their location. Let them know our property advisory team at ${agencyName} has received it. Clearly explain the route and accessibility to our project "${projectDoc?.name || 'our project'}" located at "${projectDoc?.location || 'our site'}", and consultatively offer to schedule a private site visit this weekend. Keep your response strictly grounded in [ ${lang.toUpperCase()} ].`;
+    }
+    // ── S2. SHARED CONTACT / ALTERNATE NUMBER CAPTURE ──
+    let sharedContactNote = '';
+    const sharedContact = extractSharedContactInfo(text);
+    if (sharedContact) {
+        detectedIntent = 'shared_contact';
+        const noteEntry = `Alternate Contact: ${sharedContact.name ? `${sharedContact.name} - ` : ''}${sharedContact.phone}`;
+        const existingNote = (currentLead.note || '').trim();
+        const updatedNote = existingNote.includes(sharedContact.phone)
+            ? existingNote
+            : (existingNote ? `${existingNote}\n${noteEntry}` : noteEntry);
+        await lead_model_1.default.findByIdAndUpdate(lead._id, {
+            $set: {
+                'extraFields.alternateContactPhone': sharedContact.phone,
+                ...(sharedContact.name ? { 'extraFields.alternateContactName': sharedContact.name } : {}),
+                note: updatedNote,
+                updatedAt: new Date(),
+            },
+        }).catch(() => { });
+        const salesPhoneForContact = formatDisplayPhone(await getSalesContactPhone(tenantId));
+        sharedContactNote = `USER ACTION COMPLETED: The customer shared an alternate/contact person number (${sharedContact.name ? `Name: ${sharedContact.name}, ` : ''}Phone: ${sharedContact.phone}). It has been saved in the CRM for our team.
+INSTRUCTION FOR AI: Thank them for sharing ${sharedContact.name ? `${sharedContact.name}'s` : 'the'} contact details (${sharedContact.phone}). Confirm our Advisory Team at ${agencyName} has noted it and will coordinate accordingly (they can also reach our Advisory Team directly at ${salesPhoneForContact}). Keep your reply concise and strictly in [ ${lang.toUpperCase()} ].`;
     }
     // ── A. SITE VISIT DETECTION & ENGINE ──
     if (isSiteVisitIntent(text)) {
@@ -868,102 +962,128 @@ INSTRUCTION FOR AI: Inform them that our team will send the detailed PDF brochur
             }
         }
     }
-    // ── C. HUMAN AGENT / CALL REQUEST (Handoff / Callback) ──
+    // ── C. HUMAN AGENT / CALL REQUEST (Handoff / Callback with Smart Cooldown) ──
     if (isHandoffRequested(text)) {
         detectedIntent = 'agent_handoff';
         needsAgent = true;
         aiPaused = false; // Do NOT freeze AI! Keep assistant active so other questions are not silently dropped.
-        (0, emailService_1.sendSupportAlert)({
-            subject: `🚨 Callback/Contact Requested: ${currentLead.fullName || 'Lead'}`,
-            badge: '📞 Contact / Callback',
-            title: 'Lead Requested Contact or Callback',
-            lead: currentLead,
-            project: projectDoc,
-            details: {
-                'Customer Message': text,
-                'Phone': currentLead.phone || phone || '—',
-                'Project of Interest': projectDoc?.name || 'Primary Property',
-                'Budget': currentLead.whatIsYourBudget || 'Not specified',
-            },
-            ctaText: 'Open Lead & Call Customer →',
-        }).catch(err => console.error('[Handoff] Support alert warning:', err?.message || err));
+        const CALLBACK_COOLDOWN_MS = 2 * 60 * 60 * 1000; // 2 hours
         const salesPhone = await getSalesContactPhone(tenantId);
         const formattedSalesPhone = formatDisplayPhone(salesPhone);
         const isDirectNumberQuery = isContactNumberRequest(text);
-        let callbackReply = '';
-        if (isDirectNumberQuery) {
-            if (lang === 'english') {
-                callbackReply = `Certainly! You can connect with our Advisory Team directly at *${formattedSalesPhone}* (or continue chatting right here on this WhatsApp number).
-
-Our Senior Advisor at *${agencyName}* is also available to assist you with complete details, brochures, and private site visits. Feel free to ask any questions! 🏡`;
-            }
-            else if (lang === 'hindi') {
-                callbackReply = `जी बिल्कुल! आप हमारी एडवाइजरी टीम से सीधे *${formattedSalesPhone}* पर संपर्क कर सकते हैं (या इसी व्हाट्सएप नंबर पर चैट जारी रख सकते हैं)।
-
-*${agencyName}* के हमारे सीनियर एडवाइजर प्रोजेक्ट डिटेल्स और साइट विजिट के लिए भी उपलब्ध हैं। आप बेझिझक कोई भी सवाल पूछ सकते हैं! 🏡`;
-            }
-            else {
-                callbackReply = `Ji bilkul! Aap hamari Advisory Team se directly *${formattedSalesPhone}* par call ya WhatsApp par connect kar sakte hain (ya isi chat par baat continue kar sakte hain).
-
-*${agencyName}* ke hamare Senior Property Advisor complete project details, brochures aur site visit ke liye available hain. Aap pricing ya layout ko lekar koi bhi sawaal yahan puch sakte hain! 🏡`;
-            }
+        const recentlyHandedOff = Boolean(convState?.needsAgent &&
+            convState?.lastHandoffAt &&
+            Date.now() - new Date(convState.lastHandoffAt).getTime() < CALLBACK_COOLDOWN_MS);
+        const hasSubstantiveQuestion = (0, projectKnowledgeService_1.isPropertyDetailsQuery)(text) ||
+            /(price|pricing|rate|cost|budget|bhk|size|sqft|sq\.?\s*ft|gaj|plot|location|where|kahan|possession|rera|amenities|loan|emi|discount|payment)/i.test(text);
+        if (!recentlyHandedOff) {
+            (0, emailService_1.sendSupportAlert)({
+                subject: `🚨 Callback/Contact Requested: ${currentLead.fullName || 'Lead'}`,
+                badge: '📞 Contact / Callback',
+                title: 'Lead Requested Contact or Callback',
+                lead: currentLead,
+                project: projectDoc,
+                details: {
+                    'Customer Message': text,
+                    'Phone': currentLead.phone || phone || '—',
+                    'Project of Interest': projectDoc?.name || 'Primary Property',
+                    'Budget': currentLead.whatIsYourBudget || 'Not specified',
+                },
+                ctaText: 'Open Lead & Call Customer →',
+            }).catch(err => console.error('[Handoff] Support alert warning:', err?.message || err));
+        }
+        // If user also asked a property question (e.g. "call karo aur price batao"), let the LLM answer it AND mention our Advisory Team!
+        if (!isDirectNumberQuery && hasSubstantiveQuestion) {
+            handoffNote = `USER ALSO REQUESTED A CALLBACK/AGENT: Answer their specific property question first using the verified database facts, and briefly mention at the end that our Advisory Team at ${agencyName} will also contact them shortly (or they can call us directly at ${formattedSalesPhone}).`;
         }
         else {
-            if (lang === 'english') {
-                callbackReply = `Certainly! I have registered your callback request with our Senior Property Advisor at *${agencyName}*.
+            let callbackReply = '';
+            if (isDirectNumberQuery) {
+                if (lang === 'english') {
+                    callbackReply = `Certainly! You can connect with our Advisory Team directly at *${formattedSalesPhone}* (or continue chatting right here on this WhatsApp number).
+
+Our Senior Advisor at *${agencyName}* is also available to assist you with complete details, brochures, and private site visits. Feel free to ask any questions! 🏡`;
+                }
+                else if (lang === 'hindi') {
+                    callbackReply = `जी बिल्कुल! आप हमारी एडवाइजरी टीम से सीधे *${formattedSalesPhone}* पर संपर्क कर सकते हैं (या इसी व्हाट्सएप नंबर पर चैट जारी रख सकते हैं)।
+
+*${agencyName}* के हमारे सीनियर एडवाइजर प्रोजेक्ट डिटेल्स और साइट विजिट के लिए भी उपलब्ध हैं। आप बेझिझक कोई भी सवाल पूछ सकते हैं! 🏡`;
+                }
+                else {
+                    callbackReply = `Ji bilkul! Aap hamari Advisory Team se directly *${formattedSalesPhone}* par call ya WhatsApp par connect kar sakte hain (ya isi chat par baat continue kar sakte hain).
+
+*${agencyName}* ke hamare Senior Property Advisor complete project details, brochures aur site visit ke liye available hain. Aap pricing ya layout ko lekar koi bhi sawaal yahan puch sakte hain! 🏡`;
+                }
+            }
+            else if (recentlyHandedOff) {
+                if (lang === 'english') {
+                    callbackReply = `Your callback request is already active with our Advisory Team at *${agencyName}*, and they will reach out shortly on your contact number. For immediate assistance, you can reach us directly at *${formattedSalesPhone}*! 📞`;
+                }
+                else if (lang === 'hindi') {
+                    callbackReply = `आपका कॉलबैक अनुरोध पहले से *${agencyName}* की एडवाइजरी टीम के पास सक्रिय है और हमारी टीम जल्द ही आपसे संपर्क करेगी। तुरंत सहायता के लिए आप सीधे *${formattedSalesPhone}* पर कॉल कर सकते हैं! 📞`;
+                }
+                else {
+                    callbackReply = `Aapka callback request already hamari Advisory Team (*${agencyName}*) ke paas active hai aur team jald hi aapse contact karegi. Turant baat karne ke liye aap directly *${formattedSalesPhone}* par call kar sakte hain! 📞`;
+                }
+            }
+            else {
+                if (lang === 'english') {
+                    callbackReply = `Certainly! I have registered your callback request with our Senior Property Advisor at *${agencyName}*.
 
 📞 Our advisory team will contact you shortly on your contact number.
 
 You can also reach our Advisory Team directly at *${formattedSalesPhone}* (or message us here anytime). In the meantime, feel free to ask if you have any questions regarding pricing, location, or available layouts! 🏡`;
-            }
-            else if (lang === 'hindi') {
-                callbackReply = `जी बिल्कुल! मैंने आपका कॉलबैक अनुरोध *${agencyName}* की एडवाइजरी टीम को भेज दिया है।
+                }
+                else if (lang === 'hindi') {
+                    callbackReply = `जी बिल्कुल! मैंने आपका कॉलबैक अनुरोध *${agencyName}* की एडवाइजरी टीम को भेज दिया है।
 
 📞 हमारी एडवाइजरी टीम जल्द ही आपसे आपके कॉन्टैक्ट नंबर पर संपर्क करेगी।
 
 आप सीधे हमारी एडवाइजरी टीम से *${formattedSalesPhone}* पर भी संपर्क कर सकते हैं। इस दौरान यदि आपका कोई भी सवाल हो, तो आप यहाँ पूछ सकते हैं! 🏡`;
-            }
-            else {
-                callbackReply = `Ji bilkul! Maine aapka callback request hamari Advisory Team (*${agencyName}*) ko forward kar diya hai.
+                }
+                else {
+                    callbackReply = `Ji bilkul! Maine aapka callback request hamari Advisory Team (*${agencyName}*) ko forward kar diya hai.
 
 📞 Hamari advisory team jald hi aapse aapke contact number par connect karegi.
 
 Aap hamari Advisory Team se directly *${formattedSalesPhone}* par bhi connect kar sakte hain. Is dauran agar aapka pricing ya flat layouts ko lekar koi bhi sawaal ho, toh aap freely puch sakte hain! 🏡`;
+                }
             }
-        }
-        // Persist conversation message with strict tenant isolation
-        await conversationMessage_model_1.default.create([
-            { tenantId: tenantId || null, leadId: lead._id, phone, role: 'user', content: text, createdAt: new Date() },
-            { tenantId: tenantId || null, leadId: lead._id, phone, role: 'assistant', content: callbackReply, createdAt: new Date() },
-        ]);
-        // Persist conversation state with needsAgent: true, aiPaused: false
-        await conversationState_model_1.default.findOneAndUpdate(tenantId ? { tenantId, $or: [{ phone }, { leadId: lead._id }] } : { $or: [{ phone }, { leadId: lead._id }] }, {
-            $setOnInsert: { currentStep: 'AI_CHAT', startedAt: new Date(), tenantId: tenantId || null },
-            $set: {
+            // Persist conversation message with strict tenant isolation
+            await conversationMessage_model_1.default.create([
+                { tenantId: tenantId || null, leadId: lead._id, phone, role: 'user', content: text, createdAt: new Date() },
+                { tenantId: tenantId || null, leadId: lead._id, phone, role: 'assistant', content: callbackReply, createdAt: new Date() },
+            ]);
+            // Persist conversation state with needsAgent: true, aiPaused: false, lastHandoffAt
+            await conversationState_model_1.default.findOneAndUpdate(tenantId ? { tenantId, $or: [{ phone }, { leadId: lead._id }] } : { $or: [{ phone }, { leadId: lead._id }] }, {
+                $setOnInsert: { currentStep: 'AI_CHAT', startedAt: new Date(), tenantId: tenantId || null },
+                $set: {
+                    phone,
+                    lastMessageFromUser: text,
+                    lastMessageAt: new Date(),
+                    lastActiveAt: new Date(),
+                    activeProjectId: targetProjectId,
+                    needsAgent: true,
+                    aiPaused: false,
+                    ...(!recentlyHandedOff ? { lastHandoffAt: new Date() } : {}),
+                    ...((!isFirstTurn && lang) ? { preferredLanguage: lang } : {}),
+                },
+                $inc: { attemptCount: 1 },
+            }, { upsert: true, new: true });
+            await (0, chatbotService_1.persistLeadInterest)(lead._id, 'hot', { status: 'interested' });
+            (0, aiLearningService_1.logConversationForTraining)({
+                leadId: lead._id,
                 phone,
-                lastMessageFromUser: text,
-                lastMessageAt: new Date(),
-                lastActiveAt: new Date(),
-                activeProjectId: targetProjectId,
-                needsAgent: true,
-                aiPaused: false,
-                ...((!isFirstTurn && lang) ? { preferredLanguage: lang } : {}),
-            },
-            $inc: { attemptCount: 1 },
-        }, { upsert: true, new: true });
-        await (0, chatbotService_1.persistLeadInterest)(lead._id, 'hot', { status: 'interested' });
-        (0, aiLearningService_1.logConversationForTraining)({
-            leadId: lead._id,
-            phone,
-            language: lang,
-            detectedIntent,
-            projectId: targetProjectId,
-            projectName: projectDoc?.name || agencyName,
-            userMessage: text,
-            aiResponse: callbackReply,
-            source: 'whatsapp',
-        }).catch(() => { });
-        return { reply: callbackReply, needsAgent: true, aiPaused: false };
+                language: lang,
+                detectedIntent,
+                projectId: targetProjectId,
+                projectName: projectDoc?.name || agencyName,
+                userMessage: text,
+                aiResponse: callbackReply,
+                source: 'whatsapp',
+            }).catch(() => { });
+            return { reply: callbackReply, needsAgent: true, aiPaused: false };
+        }
     }
     // ── D. PROJECT SELECTION MATCHING ──
     let activeProjects = await project_model_1.default.find(tenantId ? { tenantId, isActive: true } : { isActive: true }).lean();
@@ -1074,6 +1194,8 @@ INSTRUCTION FOR AI: The FIRST message to the customer MUST ALWAYS BE IN 100% POL
         contextParts.push(contextNote);
     if (sharedLocationNote)
         contextParts.push(sharedLocationNote);
+    if (sharedContactNote)
+        contextParts.push(sharedContactNote);
     if (projectSelectionNote)
         contextParts.push(projectSelectionNote);
     if (siteVisitNote)
@@ -1092,7 +1214,14 @@ INSTRUCTION FOR AI: The FIRST message to the customer MUST ALWAYS BE IN 100% POL
         contextParts.push(faqHintNote);
     const fullContextNote = contextParts.join('\n\n');
     // ── 6. DYNAMIC AI GENERATION GROUNDED IN DATABASE FACTS ──
-    const smartFallback = (0, projectKnowledgeService_1.buildIntelligentRealEstateResponse)(projectDoc, text, lang, activeProjects, agencyName);
+    const salesPhoneFallback = formatDisplayPhone(await getSalesContactPhone(tenantId));
+    const smartFallback = sharedContact
+        ? (lang === 'hindi'
+            ? `धन्यवाद! मैंने ${sharedContact.name ? `${sharedContact.name} का ` : ''}नंबर (${sharedContact.phone}) नोट कर लिया है। हमारी एडवाइजरी टीम जल्द ही संपर्क करेगी। आप सीधे *${salesPhoneFallback}* पर भी कॉल कर सकते हैं! 🏡`
+            : lang === 'hinglish'
+                ? `Thank you! Maine ${sharedContact.name ? `${sharedContact.name} ka ` : ''}contact number (${sharedContact.phone}) note kar liya hai. Hamari Advisory Team jald hi coordinate karegi. Aap directly *${salesPhoneFallback}* par bhi call kar sakte hain! 🏡`
+                : `Thank you! I have noted ${sharedContact.name ? `${sharedContact.name}'s ` : 'the '}contact number (${sharedContact.phone}) for our Advisory Team at *${agencyName}*. You can also reach us directly at *${salesPhoneFallback}* anytime! 🏡`)
+        : (0, projectKnowledgeService_1.buildIntelligentRealEstateResponse)(projectDoc, text, lang, activeProjects, agencyName);
     const messages = await buildMessages(lead._id, targetProjectId, text, fullContextNote, lang);
     const rawReply = await (0, llmService_1.askLLMSafe)(messages, smartFallback);
     let reply = cleanWhatsAppReply(rawReply);
@@ -1110,8 +1239,9 @@ INSTRUCTION FOR AI: The FIRST message to the customer MUST ALWAYS BE IN 100% POL
         lastMessageAt: new Date(),
         lastActiveAt: new Date(),
         activeProjectId: targetProjectId,
-        needsAgent,
+        needsAgent: needsAgent || Boolean(convState?.needsAgent),
         aiPaused,
+        ...(needsAgent ? { lastHandoffAt: new Date() } : {}),
     };
     // Only lock preferredLanguage AFTER the first turn (Turn 2 onwards) when the user has responded to our initial message:
     if (!isFirstTurn && lang) {

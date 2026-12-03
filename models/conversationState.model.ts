@@ -12,6 +12,7 @@ export interface ConversationStateDoc extends Document {
   tenantId?: Types.ObjectId | null;
   leadId: Types.ObjectId;
   phone: string;
+  whatsappLid?: string | null;
   currentStep: string;
   answers: ConversationAnswer[];
   attemptCount: number;
@@ -23,6 +24,7 @@ export interface ConversationStateDoc extends Document {
   preferredLanguage?: 'english' | 'hinglish' | 'hindi';
   aiPaused?: boolean;
   needsAgent?: boolean;
+  lastHandoffAt?: Date | null;
   startedAt: Date;
   completedAt?: Date;
   lastActiveAt: Date;
@@ -45,6 +47,7 @@ const conversationStateSchema = new Schema<ConversationStateDoc>(
     tenantId: { type: Schema.Types.ObjectId, ref: "Tenant", default: null, index: true },
     leadId: { type: Schema.Types.ObjectId, ref: 'Lead', required: true },
     phone: { type: String, required: true, index: true },
+    whatsappLid: { type: String, default: null, index: true },
     currentStep: { type: String, required: true },
     answers: [answerSchema],
     attemptCount: { type: Number, default: 0 },
@@ -64,6 +67,7 @@ const conversationStateSchema = new Schema<ConversationStateDoc>(
     },
     aiPaused: { type: Boolean, default: false },
     needsAgent: { type: Boolean, default: false },
+    lastHandoffAt: { type: Date, default: null },
     startedAt: { type: Date, default: Date.now },
     completedAt: Date,
     lastActiveAt: { type: Date, default: Date.now },
