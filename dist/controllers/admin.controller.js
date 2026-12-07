@@ -41,7 +41,7 @@ const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const json2csv_1 = require("json2csv");
 const admin_model_1 = __importDefault(require("../models/admin.model"));
-// import Tenant from "../models/tenant.model";
+const tenant_model_1 = __importDefault(require("../models/tenant.model"));
 const lead_model_1 = __importDefault(require("../models/lead.model"));
 const exceljs_1 = __importDefault(require("exceljs"));
 const xlsx_1 = __importDefault(require("xlsx"));
@@ -101,22 +101,20 @@ const adminLogin = async (req, res) => {
         const isMatch = await bcryptjs_1.default.compare(password, admin.password);
         if (!isMatch)
             return res.status(400).json({ success: false, error: "Invalid credentials" });
-        /*
-        let tenantId = (admin as any).tenantId;
-        if (!tenantId) {
-          const masterTenant = await Tenant.findOne({ isMaster: true });
-          if (masterTenant) {
-            tenantId = masterTenant._id as any;
-            admin.tenantId = masterTenant._id as any;
-            await admin.save();
-          }
+        let rawTenantId = admin.tenantId;
+        if (!rawTenantId) {
+            const masterTenant = await tenant_model_1.default.findOne({ isMaster: true });
+            if (masterTenant) {
+                rawTenantId = masterTenant._id;
+                admin.tenantId = masterTenant._id;
+                await admin.save();
+            }
         }
-        */
         let role = admin.role;
         if (!role) {
             role = admin.tenantId ? "tenant_admin" : "super_admin";
         }
-        const tenantId = admin.tenantId ? String(admin.tenantId) : undefined;
+        const tenantId = rawTenantId ? String(rawTenantId) : undefined;
         const token = jsonwebtoken_1.default.sign({
             id: admin._id,
             userId: admin._id,
@@ -201,9 +199,10 @@ exports.changePasswordLoggedIn = changePasswordLoggedIn;
 // ── Get All Leads ─────────────────────────────────────────────────────────────
 const adminGetLeads = async (req, res) => {
     try {
-        const { page = "1", limit = "10", status, source, search, dateFrom, dateTo, interest, interestLevel, } = req.query;
+        const { page = "1", limit = "10", status, source, search, dateFrom, dateTo, interest, interestLevel, followupFilter, followup, sortBy, } = req.query;
         const tenantFilter = (0, adminAuth_1.getTenantFilter)(req);
         const filter = { isDeleted: false, ...tenantFilter };
+        const andConditions = [];
         // ✅ FIX: Status filter — accept any case, store lowercase
         if (status)
             filter.status = status.toLowerCase();
@@ -227,27 +226,71 @@ const adminGetLeads = async (req, res) => {
                 // ignore
             }
             if (matchedLeadIds.length > 0) {
-                filter.$or = [
-                    { interestLevel: rawInterest },
-                    { _id: { $in: matchedLeadIds } },
-                ];
+                andConditions.push({
+                    $or: [
+                        { interestLevel: rawInterest },
+                        { _id: { $in: matchedLeadIds } },
+                    ],
+                });
             }
             else {
                 filter.interestLevel = rawInterest;
             }
         }
+        // 📅 Filter by Follow-up status
+        const rawFollowup = (followupFilter || followup || "").toLowerCase().trim();
+        if (rawFollowup && rawFollowup !== "all") {
+            const now = new Date();
+            const startOfDay = new Date(now);
+            startOfDay.setHours(0, 0, 0, 0);
+            const endOfDay = new Date(now);
+            endOfDay.setHours(23, 59, 59, 999);
+            if (rawFollowup === "active" || rawFollowup === "scheduled") {
+                filter["followUp.active"] = true;
+                filter["followUp.date"] = { $ne: null };
+            }
+            else if (rawFollowup === "today") {
+                filter["followUp.active"] = true;
+                filter["followUp.date"] = { $gte: startOfDay, $lte: endOfDay };
+            }
+            else if (rawFollowup === "overdue" || rawFollowup === "missed") {
+                filter["followUp.active"] = true;
+                filter["followUp.date"] = { $ne: null, $lt: now };
+                filter["followUp.overdueStatus"] = { $ne: "resolved" };
+            }
+            else if (rawFollowup === "upcoming") {
+                filter["followUp.active"] = true;
+                filter["followUp.date"] = { $gte: now };
+            }
+            else if (rawFollowup === "done" || rawFollowup === "resolved") {
+                andConditions.push({
+                    $or: [
+                        { "followUp.overdueStatus": "resolved" },
+                        { "followUp.active": false, "followUp.date": { $ne: null } },
+                    ],
+                });
+            }
+            else if (rawFollowup === "none") {
+                andConditions.push({
+                    $or: [
+                        { "followUp.date": null },
+                        { "followUp.date": { $exists: false } },
+                    ],
+                });
+            }
+        }
         if (search) {
             const q = search.trim();
-            filter.$and = [
-                { isDeleted: false },
-                {
-                    $or: [
-                        { fullName: { $regex: q, $options: "i" } },
-                        { phone: { $regex: q, $options: "i" } },
-                        { email: { $regex: q, $options: "i" } },
-                    ],
-                },
-            ];
+            andConditions.push({
+                $or: [
+                    { fullName: { $regex: q, $options: "i" } },
+                    { phone: { $regex: q, $options: "i" } },
+                    { email: { $regex: q, $options: "i" } },
+                ],
+            });
+        }
+        if (andConditions.length > 0) {
+            filter.$and = andConditions;
         }
         if (dateFrom || dateTo) {
             filter.receivedAt = {};
@@ -262,8 +305,14 @@ const adminGetLeads = async (req, res) => {
         const pageNum = Math.max(1, parseInt(page));
         const limitNum = Math.min(100, parseInt(limit));
         const skip = (pageNum - 1) * limitNum;
+        // Always keep newest/last lead on top by default (ignore updatedAt jumps)
+        const sortOrder = sortBy === "followup"
+            ? { "followUp.date": 1, createdAt: -1 }
+            : sortBy === "updated"
+                ? { updatedAt: -1, createdAt: -1 }
+                : { createdAt: -1, receivedAt: -1 };
         const [leads, totalLeads] = await Promise.all([
-            lead_model_1.default.find(filter).sort({ updatedAt: -1, receivedAt: -1 }).skip(skip).limit(limitNum),
+            lead_model_1.default.find(filter).sort(sortOrder).skip(skip).limit(limitNum),
             lead_model_1.default.countDocuments(filter),
         ]);
         // Ensure interestLevel is preserved and displayed in the frontend
@@ -274,9 +323,9 @@ const adminGetLeads = async (req, res) => {
             }
             return doc;
         });
-        // Status counts (unfiltered — for stat cards)
+        // Status counts (tenant-scoped, unfiltered — for stat cards)
         const statusAgg = await lead_model_1.default.aggregate([
-            { $match: { isDeleted: false } },
+            { $match: { isDeleted: false, ...tenantFilter } },
             { $group: { _id: "$status", count: { $sum: 1 } } },
         ]);
         const byStatus = {};

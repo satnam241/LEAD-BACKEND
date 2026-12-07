@@ -73,22 +73,21 @@ export const adminLogin = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: "Invalid credentials" });
 
   
-    let tenantId = (admin as any).tenantId;
-    if (!tenantId) {
+    let rawTenantId = (admin as any).tenantId;
+    if (!rawTenantId) {
       const masterTenant = await Tenant.findOne({ isMaster: true });
       if (masterTenant) {
-        tenantId = masterTenant._id as any;
+        rawTenantId = masterTenant._id as any;
         admin.tenantId = masterTenant._id as any;
         await admin.save();
       }
     }
-    
 
     let role = (admin as any).role;
     if (!role) {
       role = admin.tenantId ? "tenant_admin" : "super_admin";
     }
-    const tenantId = (admin as any).tenantId ? String((admin as any).tenantId) : undefined;
+    const tenantId = rawTenantId ? String(rawTenantId) : undefined;
     const token = jwt.sign(
       {
         id: admin._id,
