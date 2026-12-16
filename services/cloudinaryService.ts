@@ -1,28 +1,81 @@
 import { v2 as cloudinary, UploadApiResponse } from 'cloudinary';
+import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 
-const CLOUD_NAME = (process.env.CLOUDINARY_CLOUD_NAME || '').trim();
-const API_KEY = (process.env.CLOUDINARY_API_KEY || '').trim();
-const API_SECRET = (process.env.CLOUDINARY_API_SECRET || '').trim();
-const BASE_FOLDER = (
-  process.env.CLOUDINARY_FOLDER ||
-  process.env.CLOUDINARY_KEY_NAME ||
-  'leads'
-).trim();
+function loadEnvFallbackIfNeeded(): void {
+  if (
+    process.env.CLOUDINARY_CLOUD_NAME &&
+    process.env.CLOUDINARY_API_KEY &&
+    process.env.CLOUDINARY_API_SECRET
+  ) {
+    return;
+  }
+  const candidateEnvPaths = [
+    path.resolve(process.cwd(), '.env'),
+    path.resolve(__dirname, '..', '.env'),
+    path.resolve(__dirname, '..', '..', '.env'),
+  ];
+  for (const envPath of candidateEnvPaths) {
+    if (fs.existsSync(envPath)) {
+      dotenv.config({ path: envPath });
+      if (
+        process.env.CLOUDINARY_CLOUD_NAME &&
+        process.env.CLOUDINARY_API_KEY &&
+        process.env.CLOUDINARY_API_SECRET
+      ) {
+        return;
+      }
+    }
+  }
+}
 
-if (CLOUD_NAME && API_KEY && API_SECRET) {
-  cloudinary.config({
-    cloud_name: CLOUD_NAME,
-    api_key: API_KEY,
-    api_secret: API_SECRET,
-    secure: true,
-  });
+function getCloudinaryCredentials(): {
+  cloudName: string;
+  apiKey: string;
+  apiSecret: string;
+  baseFolder: string;
+} {
+  loadEnvFallbackIfNeeded();
+
+  let cloudName = (process.env.CLOUDINARY_CLOUD_NAME || '').trim();
+  let apiKey = (process.env.CLOUDINARY_API_KEY || '').trim();
+  let apiSecret = (process.env.CLOUDINARY_API_SECRET || '').trim();
+
+  // Also support standard CLOUDINARY_URL=cloudinary://api_key:api_secret@cloud_name
+  if ((!cloudName || !apiKey || !apiSecret) && process.env.CLOUDINARY_URL) {
+    try {
+      const parsed = new URL(process.env.CLOUDINARY_URL.trim());
+      cloudName = cloudName || parsed.hostname;
+      apiKey = apiKey || decodeURIComponent(parsed.username);
+      apiSecret = apiSecret || decodeURIComponent(parsed.password);
+    } catch {
+      // Ignore malformed CLOUDINARY_URL
+    }
+  }
+
+  const baseFolder = (
+    process.env.CLOUDINARY_FOLDER ||
+    process.env.CLOUDINARY_KEY_NAME ||
+    'leads'
+  ).trim();
+
+  if (cloudName && apiKey && apiSecret) {
+    cloudinary.config({
+      cloud_name: cloudName,
+      api_key: apiKey,
+      api_secret: apiSecret,
+      secure: true,
+    });
+  }
+
+  return { cloudName, apiKey, apiSecret, baseFolder };
 }
 
 export function isCloudinaryConfigured(): boolean {
-  return Boolean(CLOUD_NAME && API_KEY && API_SECRET);
+  const { cloudName, apiKey, apiSecret } = getCloudinaryCredentials();
+  return Boolean(cloudName && apiKey && apiSecret);
 }
 
 export function isCloudinaryUrl(url?: string): boolean {
@@ -57,11 +110,13 @@ export function getProjectCloudinaryFolder(
   projectSlugOrId: string,
   category: ProjectMediaCategory
 ): string {
-  return `${BASE_FOLDER}/projects/${sanitizeFolderSegment(projectSlugOrId)}/${category}`;
+  const { baseFolder } = getCloudinaryCredentials();
+  return `${baseFolder}/projects/${sanitizeFolderSegment(projectSlugOrId)}/${category}`;
 }
 
 export function getTemplateCloudinaryFolder(): string {
-  return `${BASE_FOLDER}/templates`;
+  const { baseFolder } = getCloudinaryCredentials();
+  return `${baseFolder}/templates`;
 }
 
 export function inferCloudinaryResourceType(
