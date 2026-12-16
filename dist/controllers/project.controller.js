@@ -45,6 +45,26 @@ exports.updateProject = updateProject;
 exports.deactivateProject = deactivateProject;
 const project_model_1 = __importDefault(require("../models/project.model"));
 const adminAuth_1 = require("../middleware/adminAuth");
+const upload_1 = require("../middleware/upload");
+const cloudinaryService_1 = require("../services/cloudinaryService");
+function collectUploadedFiles(req) {
+    if (Array.isArray(req.files)) {
+        return req.files;
+    }
+    if (req.files && typeof req.files === 'object') {
+        return Object.values(req.files).flat();
+    }
+    return [];
+}
+function normalizeUrlArrayInput(value) {
+    if (!value)
+        return [];
+    const rawList = Array.isArray(value) ? value : [value];
+    return rawList
+        .flatMap(item => (typeof item === 'string' ? item.split(/\r?\n/) : []))
+        .map(s => s.trim())
+        .filter(Boolean);
+}
 // GET /api/projects - List all projects for authenticated tenant
 async function listProjects(req, res) {
     try {
@@ -75,7 +95,6 @@ async function getProjectById(req, res) {
 async function createProject(req, res) {
     try {
         const tenantId = req.tenantId;
-        // Check tenant project limits via centralized Limit Service
         if (tenantId) {
             const { canTenantAddProject } = await Promise.resolve().then(() => __importStar(require("../services/tenantLimitService")));
             const check = await canTenantAddProject(tenantId);
@@ -102,6 +121,31 @@ async function createProject(req, res) {
             return;
         }
         const finalLocationUrl = (locationUrl || locationLink || googleMapsUrl || '').toString().trim();
+        const rawImages = normalizeUrlArrayInput(images);
+        const rawVideos = normalizeUrlArrayInput(videos);
+        const cloudImages = await Promise.all(rawImages.map(url => (0, cloudinaryService_1.ensureMediaOnCloudinary)(url, {
+            folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(finalSlug, 'images'),
+            resourceType: 'image',
+            allowExternalFallback: true,
+        })));
+        const cloudVideos = await Promise.all(rawVideos.map(url => (0, cloudinaryService_1.ensureMediaOnCloudinary)(url, {
+            folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(finalSlug, 'videos'),
+            resourceType: 'video',
+            allowExternalFallback: true,
+        })));
+        const cloudMap = map
+            ? await (0, cloudinaryService_1.ensureMediaOnCloudinary)(String(map), {
+                folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(finalSlug, 'map'),
+                allowExternalFallback: true,
+            })
+            : '';
+        const cloudBrochure = brochure
+            ? await (0, cloudinaryService_1.ensureMediaOnCloudinary)(String(brochure), {
+                folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(finalSlug, 'brochure'),
+                resourceType: 'raw',
+                allowExternalFallback: true,
+            })
+            : '';
         const project = await project_model_1.default.create({
             name: name.trim(),
             slug: finalSlug,
@@ -122,10 +166,10 @@ async function createProject(req, res) {
             doNotSay: Array.isArray(doNotSay) ? doNotSay.map((d) => d.trim()) : [],
             faqs: Array.isArray(faqs) ? faqs : [],
             welcomeMessage: welcomeMessage || '',
-            images: Array.isArray(images) ? images : [],
-            videos: Array.isArray(videos) ? videos : [],
-            map: map || '',
-            brochure: brochure || '',
+            images: cloudImages,
+            videos: cloudVideos,
+            map: cloudMap,
+            brochure: cloudBrochure,
             isActive: isActive !== undefined ? Boolean(isActive) : true,
         });
         res.status(201).json({ success: true, project });
@@ -134,8 +178,9 @@ async function createProject(req, res) {
         res.status(500).json({ success: false, error: err.message || 'Failed to create project' });
     }
 }
-// POST /api/projects/:id/media - Upload images, videos, and map for a project
+// POST /api/projects/:id/media - Upload any number of images, videos, layout/map & brochure to Cloudinary for a project
 async function uploadProjectMedia(req, res) {
+    const allFiles = collectUploadedFiles(req);
     try {
         const { id } = req.params;
         const filter = { _id: id, ...(0, adminAuth_1.getTenantFilter)(req) };
@@ -144,41 +189,113 @@ async function uploadProjectMedia(req, res) {
             res.status(404).json({ success: false, error: 'Project not found' });
             return;
         }
-        const files = req.files;
-        if (files) {
-            const imgFiles = files.images || files.image;
-            if (imgFiles && imgFiles.length > 0) {
-                const newImages = imgFiles.map(f => `/public/uploads/${f.filename}`);
-                project.images = [...(project.images || []), ...newImages];
+        if (allFiles.length > 0 && !(0, cloudinaryService_1.isCloudinaryConfigured)()) {
+            res.status(500).json({ success: false, error: 'Cloudinary is not configured on the server' });
+            return;
+        }
+        const projectKey = project.slug || String(project._id);
+        const uploadedImages = [];
+        const uploadedVideos = [];
+        let uploadedMapUrl = '';
+        let uploadedBrochureUrl = '';
+        for (const file of allFiles) {
+            const field = (file.fieldname || '').toLowerCase();
+            const inferredType = (0, cloudinaryService_1.inferCloudinaryResourceType)(file.originalname || file.path, file.mimetype);
+            if (field === 'map' || field === 'layout') {
+                const uploaded = await (0, cloudinaryService_1.uploadLocalFileToCloudinary)(file.path, {
+                    folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(projectKey, 'map'),
+                    resourceType: inferredType === 'video' ? 'image' : inferredType,
+                    originalFilename: file.originalname,
+                    mimetype: file.mimetype,
+                });
+                uploadedMapUrl = uploaded.secureUrl;
             }
-            const vidFiles = files.videos || files.video;
-            if (vidFiles && vidFiles.length > 0) {
-                const newVideos = vidFiles.map(f => `/public/uploads/${f.filename}`);
-                project.videos = [...(project.videos || []), ...newVideos];
+            else if (field === 'brochure') {
+                const uploaded = await (0, cloudinaryService_1.uploadLocalFileToCloudinary)(file.path, {
+                    folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(projectKey, 'brochure'),
+                    resourceType: inferredType === 'image' ? 'image' : 'raw',
+                    originalFilename: file.originalname,
+                    mimetype: file.mimetype,
+                });
+                uploadedBrochureUrl = uploaded.secureUrl;
             }
-            if (files.map && files.map.length > 0) {
-                project.map = `/public/uploads/${files.map[0].filename}`;
+            else if (field === 'videos' || field === 'video' || inferredType === 'video') {
+                const uploaded = await (0, cloudinaryService_1.uploadLocalFileToCloudinary)(file.path, {
+                    folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(projectKey, 'videos'),
+                    resourceType: 'video',
+                    originalFilename: file.originalname,
+                    mimetype: file.mimetype,
+                });
+                uploadedVideos.push(uploaded.secureUrl);
             }
-            if (files.brochure && files.brochure.length > 0) {
-                project.brochure = `/public/uploads/${files.brochure[0].filename}`;
+            else {
+                const uploaded = await (0, cloudinaryService_1.uploadLocalFileToCloudinary)(file.path, {
+                    folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(projectKey, 'images'),
+                    resourceType: inferredType === 'raw' ? 'raw' : 'image',
+                    originalFilename: file.originalname,
+                    mimetype: file.mimetype,
+                });
+                uploadedImages.push(uploaded.secureUrl);
             }
         }
-        const { images, image, videos, video, map, brochure, locationUrl, locationLink, googleMapsUrl } = req.body;
-        const directImages = images || image;
-        if (directImages) {
-            const arr = Array.isArray(directImages) ? directImages : [directImages];
-            project.images = [...(project.images || []), ...arr.filter(Boolean)];
+        if (uploadedImages.length > 0) {
+            project.images = [...(project.images || []), ...uploadedImages];
         }
-        const directVideos = videos || video;
-        if (directVideos) {
-            const arr = Array.isArray(directVideos) ? directVideos : [directVideos];
-            project.videos = [...(project.videos || []), ...arr.filter(Boolean)];
+        if (uploadedVideos.length > 0) {
+            project.videos = [...(project.videos || []), ...uploadedVideos];
         }
-        if (map) {
-            project.map = map;
+        if (uploadedMapUrl) {
+            if (project.map && project.map !== uploadedMapUrl) {
+                await (0, cloudinaryService_1.deleteFromCloudinaryByUrl)(project.map).catch(() => false);
+            }
+            project.map = uploadedMapUrl;
         }
-        if (brochure) {
-            project.brochure = brochure;
+        if (uploadedBrochureUrl) {
+            if (project.brochure && project.brochure !== uploadedBrochureUrl) {
+                await (0, cloudinaryService_1.deleteFromCloudinaryByUrl)(project.brochure).catch(() => false);
+            }
+            project.brochure = uploadedBrochureUrl;
+        }
+        const { images, image, videos, video, map, layout, brochure, locationUrl, locationLink, googleMapsUrl } = req.body;
+        const directImages = normalizeUrlArrayInput(images || image);
+        if (directImages.length > 0) {
+            const mirroredImages = await Promise.all(directImages.map(url => (0, cloudinaryService_1.ensureMediaOnCloudinary)(url, {
+                folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(projectKey, 'images'),
+                resourceType: 'image',
+                allowExternalFallback: true,
+            })));
+            project.images = [...(project.images || []), ...mirroredImages.filter(Boolean)];
+        }
+        const directVideos = normalizeUrlArrayInput(videos || video);
+        if (directVideos.length > 0) {
+            const mirroredVideos = await Promise.all(directVideos.map(url => (0, cloudinaryService_1.ensureMediaOnCloudinary)(url, {
+                folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(projectKey, 'videos'),
+                resourceType: 'video',
+                allowExternalFallback: true,
+            })));
+            project.videos = [...(project.videos || []), ...mirroredVideos.filter(Boolean)];
+        }
+        const directMap = map || layout;
+        if (directMap && String(directMap).trim()) {
+            const nextMap = await (0, cloudinaryService_1.ensureMediaOnCloudinary)(String(directMap).trim(), {
+                folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(projectKey, 'map'),
+                allowExternalFallback: true,
+            });
+            if (project.map && project.map !== nextMap) {
+                await (0, cloudinaryService_1.deleteFromCloudinaryByUrl)(project.map).catch(() => false);
+            }
+            project.map = nextMap;
+        }
+        if (brochure && String(brochure).trim()) {
+            const nextBrochure = await (0, cloudinaryService_1.ensureMediaOnCloudinary)(String(brochure).trim(), {
+                folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(projectKey, 'brochure'),
+                resourceType: 'raw',
+                allowExternalFallback: true,
+            });
+            if (project.brochure && project.brochure !== nextBrochure) {
+                await (0, cloudinaryService_1.deleteFromCloudinaryByUrl)(project.brochure).catch(() => false);
+            }
+            project.brochure = nextBrochure;
         }
         const finalLocLink = locationUrl || locationLink || googleMapsUrl;
         if (finalLocLink !== undefined) {
@@ -187,15 +304,18 @@ async function uploadProjectMedia(req, res) {
         await project.save();
         res.json({
             success: true,
-            message: 'Project media uploaded and saved successfully',
+            message: 'Project media uploaded to Cloudinary and saved successfully',
             project,
         });
     }
     catch (err) {
         res.status(500).json({ success: false, error: err.message || 'Failed to upload project media' });
     }
+    finally {
+        (0, upload_1.cleanupTempFiles)(allFiles);
+    }
 }
-// DELETE /api/projects/:id/media - Delete a specific media asset from a project
+// DELETE /api/projects/:id/media - Delete a specific media asset from a project & Cloudinary
 async function deleteProjectMedia(req, res) {
     try {
         const { id } = req.params;
@@ -206,17 +326,23 @@ async function deleteProjectMedia(req, res) {
             res.status(404).json({ success: false, error: 'Project not found' });
             return;
         }
+        let urlToDelete = typeof url === 'string' ? url : '';
         if (type === 'image' || type === 'images') {
             project.images = (project.images || []).filter(img => img !== url);
         }
         else if (type === 'video' || type === 'videos') {
             project.videos = (project.videos || []).filter(vid => vid !== url);
         }
-        else if (type === 'map') {
+        else if (type === 'map' || type === 'layout') {
+            urlToDelete = urlToDelete || project.map || '';
             project.map = '';
         }
         else if (type === 'brochure') {
+            urlToDelete = urlToDelete || project.brochure || '';
             project.brochure = '';
+        }
+        if (urlToDelete) {
+            await (0, cloudinaryService_1.deleteFromCloudinaryByUrl)(urlToDelete).catch(() => false);
         }
         await project.save();
         res.json({ success: true, message: 'Media removed successfully', project });
@@ -231,6 +357,11 @@ async function updateProject(req, res) {
         const { id } = req.params;
         const updateData = { ...req.body };
         const tenantFilter = (0, adminAuth_1.getTenantFilter)(req);
+        const existingProject = await project_model_1.default.findOne({ _id: id, ...tenantFilter });
+        if (!existingProject) {
+            res.status(404).json({ success: false, error: 'Project not found' });
+            return;
+        }
         const locLink = updateData.locationUrl || updateData.locationLink || updateData.googleMapsUrl;
         if (locLink !== undefined) {
             updateData.locationUrl = locLink ? String(locLink).trim() : '';
@@ -243,11 +374,37 @@ async function updateProject(req, res) {
                 return;
             }
         }
-        const project = await project_model_1.default.findOneAndUpdate({ _id: id, ...tenantFilter }, updateData, { new: true });
-        if (!project) {
-            res.status(404).json({ success: false, error: 'Project not found' });
-            return;
+        const projectKey = updateData.slug || existingProject.slug || String(existingProject._id);
+        if (updateData.images !== undefined) {
+            const imgs = normalizeUrlArrayInput(updateData.images);
+            updateData.images = await Promise.all(imgs.map(url => (0, cloudinaryService_1.ensureMediaOnCloudinary)(url, {
+                folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(projectKey, 'images'),
+                resourceType: 'image',
+                allowExternalFallback: true,
+            })));
         }
+        if (updateData.videos !== undefined) {
+            const vids = normalizeUrlArrayInput(updateData.videos);
+            updateData.videos = await Promise.all(vids.map(url => (0, cloudinaryService_1.ensureMediaOnCloudinary)(url, {
+                folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(projectKey, 'videos'),
+                resourceType: 'video',
+                allowExternalFallback: true,
+            })));
+        }
+        if (updateData.map !== undefined && String(updateData.map).trim()) {
+            updateData.map = await (0, cloudinaryService_1.ensureMediaOnCloudinary)(String(updateData.map).trim(), {
+                folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(projectKey, 'map'),
+                allowExternalFallback: true,
+            });
+        }
+        if (updateData.brochure !== undefined && String(updateData.brochure).trim()) {
+            updateData.brochure = await (0, cloudinaryService_1.ensureMediaOnCloudinary)(String(updateData.brochure).trim(), {
+                folder: (0, cloudinaryService_1.getProjectCloudinaryFolder)(projectKey, 'brochure'),
+                resourceType: 'raw',
+                allowExternalFallback: true,
+            });
+        }
+        const project = await project_model_1.default.findOneAndUpdate({ _id: id, ...tenantFilter }, updateData, { new: true });
         res.json({ success: true, project });
     }
     catch (err) {

@@ -19,18 +19,11 @@ router.post('/', adminAuth, createProject);
 router.put('/:id', adminAuth, updateProject);
 router.patch('/:id/deactivate', adminAuth, deactivateProject);
 
-// Safe Multer upload handler with error handling
+// Unlimited multi-file upload handler (images, videos, map/layout, brochure) backed by Cloudinary
 const handleMediaUpload = (req: any, res: any, next: any) => {
-  const uploadFields = uploadMedia.fields([
-    { name: 'images', maxCount: 10 },
-    { name: 'image', maxCount: 10 },
-    { name: 'videos', maxCount: 5 },
-    { name: 'video', maxCount: 5 },
-    { name: 'map', maxCount: 1 },
-    { name: 'brochure', maxCount: 1 },
-  ]);
+  const uploadAny = uploadMedia.any();
 
-  uploadFields(req, res, (err: any) => {
+  uploadAny(req, res, (err: any) => {
     if (err) {
       console.error('[UploadMedia Error]:', err.message);
       return res.status(400).json({
@@ -42,7 +35,7 @@ const handleMediaUpload = (req: any, res: any, next: any) => {
   });
 };
 
-// Media Upload & Delete routes for Project (Images, Videos, Map, Brochure)
+// Media Upload & Delete routes for Project (Images, Videos, Map/Layout, Brochure)
 router.post('/:id/media', adminAuth, handleMediaUpload, uploadProjectMedia);
 router.delete('/:id/media', adminAuth, deleteProjectMedia);
 

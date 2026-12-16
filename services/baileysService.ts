@@ -759,7 +759,8 @@ async function resolveMediaPayload(mediaUrl: string): Promise<Buffer | { url: st
         console.log(`[Baileys] 🌐 Pre-fetching media buffer via HTTP: ${cleanUrl}`);
         const res = await axios.get(cleanUrl, {
           responseType: 'arraybuffer',
-          timeout: 15000,
+          timeout: 60000,
+          maxContentLength: 100 * 1024 * 1024,
           headers: { 'User-Agent': 'Mozilla/5.0' },
         });
         if (res.data && res.data.length > 0) {
@@ -804,7 +805,12 @@ export async function sendMedia(
     const payload = await resolveMediaPayload(mediaUrl);
     const cleanUrl = mediaUrl.toLowerCase().split('?')[0];
 
-    const isVideo = cleanUrl.endsWith('.mp4') || cleanUrl.endsWith('.mov') || cleanUrl.endsWith('.webm') || cleanUrl.endsWith('.mkv');
+    const isVideo =
+      cleanUrl.endsWith('.mp4') ||
+      cleanUrl.endsWith('.mov') ||
+      cleanUrl.endsWith('.webm') ||
+      cleanUrl.endsWith('.mkv') ||
+      cleanUrl.includes('/video/upload/');
     const isPdf = cleanUrl.endsWith('.pdf');
 
     let messagePayload: any;

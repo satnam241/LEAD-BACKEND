@@ -2,6 +2,14 @@ import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import Template from '../models/template.model';
 import { getTenantFilter, AuthenticatedRequest } from '../middleware/adminAuth';
+import { cleanupTempFiles } from '../middleware/upload';
+import {
+  deleteFromCloudinaryByUrl,
+  ensureMediaOnCloudinary,
+  getTemplateCloudinaryFolder,
+  isCloudinaryConfigured,
+  uploadLocalFileToCloudinary,
+} from '../services/cloudinaryService';
 
 const NAME_REGEX = /^[a-z0-9_]+$/;
 
@@ -24,18 +32,27 @@ export async function uploadTemplateImage(req: Request, res: Response): Promise<
       res.status(400).json({ message: 'No image file uploaded' });
       return;
     }
-    const relativeUrl = `/public/uploads/${req.file.filename}`;
-    const host = req.get('host') || 'localhost:4520';
-    const protocol = req.protocol || 'http';
-    const fullUrl = `${protocol}://${host}${relativeUrl}`;
+    if (!isCloudinaryConfigured()) {
+      res.status(500).json({ message: 'Cloudinary is not configured on the server' });
+      return;
+    }
+
+    const uploaded = await uploadLocalFileToCloudinary(req.file.path, {
+      folder: getTemplateCloudinaryFolder(),
+      resourceType: 'image',
+      originalFilename: req.file.originalname,
+      mimetype: req.file.mimetype,
+    });
 
     res.status(201).json({
-      url: fullUrl,
-      relativeUrl,
-      filename: req.file.filename,
+      url: uploaded.secureUrl,
+      relativeUrl: uploaded.secureUrl,
+      filename: uploaded.publicId,
     });
   } catch (err) {
     res.status(500).json({ message: 'Image upload failed', error: (err as Error).message });
+  } finally {
+    cleanupTempFiles(req.file ? [req.file] : undefined);
   }
 }
 
@@ -122,6 +139,14 @@ export async function createTemplate(req: Request<unknown, unknown, CreateTempla
     }
 
     const tenantId = (req as any).tenantId || null;
+    const finalImageUrl = imageUrl?.trim()
+      ? await ensureMediaOnCloudinary(imageUrl.trim(), {
+          folder: getTemplateCloudinaryFolder(),
+          resourceType: 'image',
+          allowExternalFallback: true,
+        })
+      : null;
+
     const template = await Template.create({
       tenantId: tenantId ? (mongoose.Types.ObjectId.isValid(tenantId) ? new mongoose.Types.ObjectId(tenantId) : tenantId) : null,
       name,
@@ -129,7 +154,7 @@ export async function createTemplate(req: Request<unknown, unknown, CreateTempla
       bodyText,
       variables,
       header: header?.trim() || null,
-      imageUrl: imageUrl?.trim() || null,
+      imageUrl: finalImageUrl,
       footer: footer?.trim() || null,
       type: finalType,
       options: Array.isArray(options) ? options.filter(Boolean) : [],
@@ -166,7 +191,15 @@ export async function updateTemplate(req: Request, res: Response): Promise<void>
     if (bodyText !== undefined) updates.bodyText = bodyText;
     if (variables !== undefined) updates.variables = variables;
     if (header !== undefined) updates.header = header ? header.trim() : null;
-    if (imageUrl !== undefined) updates.imageUrl = imageUrl ? imageUrl.trim() : null;
+    if (imageUrl !== undefined) {
+      updates.imageUrl = imageUrl
+        ? await ensureMediaOnCloudinary(imageUrl.trim(), {
+            folder: getTemplateCloudinaryFolder(),
+            resourceType: 'image',
+            allowExternalFallback: true,
+          })
+        : null;
+    }
     if (footer !== undefined) updates.footer = footer ? footer.trim() : null;
     if (type !== undefined) updates.type = type;
     if (options !== undefined) updates.options = Array.isArray(options) ? options.filter(Boolean) : [];
@@ -191,6 +224,9 @@ export async function deleteTemplate(req: Request, res: Response): Promise<void>
     if (!deleted) {
       res.status(404).json({ message: 'Template not found' });
       return;
+    }
+    if (deleted.imageUrl) {
+      await deleteFromCloudinaryByUrl(deleted.imageUrl).catch(() => false);
     }
     res.json({ message: 'Template deleted' });
   } catch (err) {

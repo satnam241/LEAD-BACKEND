@@ -2,12 +2,13 @@ import multer, { FileFilterCallback } from "multer";
 import { Request } from "express";
 import path from "path";
 import fs from "fs";
+import os from "os";
 import crypto from "crypto";
 
-// Ensure public/uploads directory exists safely
-const UPLOAD_DIR = path.join(process.cwd(), "public", "uploads");
-if (!fs.existsSync(UPLOAD_DIR)) {
-  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+// Temporary staging directory before streaming/uploading to Cloudinary
+const TEMP_UPLOAD_DIR = path.join(os.tmpdir(), "lead-crm-uploads");
+if (!fs.existsSync(TEMP_UPLOAD_DIR)) {
+  fs.mkdirSync(TEMP_UPLOAD_DIR, { recursive: true });
 }
 
 // Allowed image, video, and document extensions and MIME types
@@ -41,10 +42,12 @@ const ALLOWED_EXTENSIONS = new Set([
 
 const storage = multer.diskStorage({
   destination: (_req: Request, _file: Express.Multer.File, cb) => {
-    cb(null, UPLOAD_DIR);
+    if (!fs.existsSync(TEMP_UPLOAD_DIR)) {
+      fs.mkdirSync(TEMP_UPLOAD_DIR, { recursive: true });
+    }
+    cb(null, TEMP_UPLOAD_DIR);
   },
   filename: (_req: Request, file: Express.Multer.File, cb) => {
-    // Generate secure, random hex filename to prevent path traversal & overwrite attacks
     const ext = path.extname(file.originalname).toLowerCase();
     const safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : ".jpg";
     const randomName = crypto.randomBytes(16).toString("hex") + safeExt;
@@ -65,11 +68,24 @@ const fileFilter = (
   }
 };
 
+export function cleanupTempFiles(files: Express.Multer.File[] | undefined): void {
+  if (!files || files.length === 0) return;
+  for (const file of files) {
+    if (file?.path && fs.existsSync(file.path)) {
+      try {
+        fs.unlinkSync(file.path);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+}
+
 export const upload = multer({
   storage,
   fileFilter,
   limits: {
-    fileSize: 10 * 1024 * 1024, // 10MB limit for general images
+    fileSize: 15 * 1024 * 1024, // 15MB limit for template images
     files: 1,
   },
 });
@@ -78,6 +94,6 @@ export const uploadMedia = multer({
   storage,
   fileFilter,
   limits: {
-    fileSize: 250 * 1024 * 1024, // 250MB limit for high-definition video walkthroughs and documents
+    fileSize: 250 * 1024 * 1024, // 250MB limit per file for HD videos, images, maps & brochures
   },
 });

@@ -88,13 +88,35 @@ export const sendWhatsAppUnified = async (
     try {
       console.log("📤 Sending via Meta →", norm);
 
+      const cleanMediaUrl = (mediaUrl || "").toLowerCase().split("?")[0];
+      const isVideoMedia =
+        cleanMediaUrl.endsWith(".mp4") ||
+        cleanMediaUrl.endsWith(".mov") ||
+        cleanMediaUrl.endsWith(".webm") ||
+        cleanMediaUrl.includes("/video/upload/");
+      const isPdfMedia = cleanMediaUrl.endsWith(".pdf");
+
       const body = mediaUrl
-        ? {
-            messaging_product: "whatsapp",
-            to: norm,
-            type: "image",
-            image: { link: mediaUrl, caption: text || "" },
-          }
+        ? isVideoMedia
+          ? {
+              messaging_product: "whatsapp",
+              to: norm,
+              type: "video",
+              video: { link: mediaUrl, caption: text || "" },
+            }
+          : isPdfMedia
+          ? {
+              messaging_product: "whatsapp",
+              to: norm,
+              type: "document",
+              document: { link: mediaUrl, caption: text || "", filename: "Document.pdf" },
+            }
+          : {
+              messaging_product: "whatsapp",
+              to: norm,
+              type: "image",
+              image: { link: mediaUrl, caption: text || "" },
+            }
         : {
             messaging_product: "whatsapp",
             to: norm,
