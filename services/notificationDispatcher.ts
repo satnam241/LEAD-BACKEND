@@ -86,7 +86,7 @@ export async function getVapidPublicKey(): Promise<string | null> {
   return ensureVapidConfigured();
 }
 
-async function resolveAdminWhatsAppPhones(tenantId?: string | null): Promise<string[]> {
+export async function resolveAdminWhatsAppPhones(tenantId?: string | null): Promise<string[]> {
   const phones = new Set<string>();
 
   const envPhones = [

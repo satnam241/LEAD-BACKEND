@@ -7,6 +7,7 @@ exports.startFollowupWorker = startFollowupWorker;
 const lead_model_1 = __importDefault(require("../models/lead.model"));
 const queueRegistry_1 = require("../queues/queueRegistry");
 const followupNotifier_1 = require("../services/followupNotifier");
+const dailySummaryService_1 = require("../services/dailySummaryService");
 function startFollowupWorker() {
     return (0, queueRegistry_1.createRegisteredWorker)(queueRegistry_1.QUEUE_NAMES.FOLLOWUP, async (job) => {
         switch (job.name) {
@@ -18,6 +19,9 @@ function startFollowupWorker() {
                 break;
             case 'inactive-nudges':
                 await (0, followupNotifier_1.checkAndNudgeInactiveLeads)();
+                break;
+            case 'daily-owner-summary':
+                await (0, dailySummaryService_1.sendAllDailyOwnerSummaries)();
                 break;
             case 'exact-followup-alert': {
                 const leadId = job.data?.leadId;

@@ -295,8 +295,12 @@ export async function startFollowupNotifier() {
   cron.schedule("0 9 * * *", checkAndNotify, { timezone: "Asia/Kolkata" });
   cron.schedule("*/5 * * * *", checkExactTimeAlerts, { timezone: "Asia/Kolkata" });
   cron.schedule("30 11,17 * * *", checkAndNudgeInactiveLeads, { timezone: "Asia/Kolkata" });
+  cron.schedule("0 20 * * *", async () => {
+    const { sendAllDailyOwnerSummaries } = await import("./dailySummaryService");
+    await sendAllDailyOwnerSummaries();
+  }, { timezone: "Asia/Kolkata" });
 
-  console.log("Follow-up notifiers scheduled via node-cron — daily 9:00 AM digest + every 5min exact-time alert + smart inactive nudges (11:30 AM & 5:30 PM)");
+  console.log("Follow-up notifiers scheduled via node-cron — daily 9:00 AM digest + every 5min exact-time alert + smart inactive nudges (11:30 AM & 5:30 PM) + 8:00 PM owner summary");
 }
 
 export { checkAndNotify, checkExactTimeAlerts, checkAndNudgeInactiveLeads };

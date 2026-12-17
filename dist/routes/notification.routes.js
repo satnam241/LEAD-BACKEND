@@ -9,6 +9,7 @@ const adminAuth_1 = require("../middleware/adminAuth");
 const admin_controller_1 = require("../controllers/admin.controller");
 const pushSubscription_model_1 = __importDefault(require("../models/pushSubscription.model"));
 const notificationDispatcher_1 = require("../services/notificationDispatcher");
+const dailySummaryService_1 = require("../services/dailySummaryService");
 const router = (0, express_1.Router)();
 router.get('/', adminAuth_1.adminAuth, admin_controller_1.getNotifications);
 router.get('/vapid-public-key', adminAuth_1.adminAuth, async (_req, res) => {
@@ -85,6 +86,16 @@ router.post('/test', adminAuth_1.adminAuth, async (req, res) => {
     }
     catch (err) {
         res.status(500).json({ success: false, error: err?.message || 'Test dispatch failed' });
+    }
+});
+router.post('/daily-summary/test', adminAuth_1.adminAuth, async (req, res) => {
+    try {
+        const agencyName = req.tenant?.name || 'Lead CRM';
+        const result = await (0, dailySummaryService_1.dispatchDailySummaryForTenant)(req.tenantId || null, agencyName);
+        res.json({ success: true, ...result });
+    }
+    catch (err) {
+        res.status(500).json({ success: false, error: err?.message || 'Daily summary dispatch failed' });
     }
 });
 exports.default = router;

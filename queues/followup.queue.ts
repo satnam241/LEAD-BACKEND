@@ -34,6 +34,12 @@ export async function registerFollowupSchedulers(): Promise<boolean> {
     { name: 'inactive-nudges', data: {} }
   );
 
+  await queue.upsertJobScheduler(
+    'followup-daily-owner-summary',
+    { pattern: '0 20 * * *', tz: 'Asia/Kolkata' },
+    { name: 'daily-owner-summary', data: {} }
+  );
+
   return true;
 }
 

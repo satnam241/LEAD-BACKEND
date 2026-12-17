@@ -307,6 +307,10 @@ async function startFollowupNotifier() {
     node_cron_1.default.schedule("0 9 * * *", checkAndNotify, { timezone: "Asia/Kolkata" });
     node_cron_1.default.schedule("*/5 * * * *", checkExactTimeAlerts, { timezone: "Asia/Kolkata" });
     node_cron_1.default.schedule("30 11,17 * * *", checkAndNudgeInactiveLeads, { timezone: "Asia/Kolkata" });
-    console.log("Follow-up notifiers scheduled via node-cron — daily 9:00 AM digest + every 5min exact-time alert + smart inactive nudges (11:30 AM & 5:30 PM)");
+    node_cron_1.default.schedule("0 20 * * *", async () => {
+        const { sendAllDailyOwnerSummaries } = await Promise.resolve().then(() => __importStar(require("./dailySummaryService")));
+        await sendAllDailyOwnerSummaries();
+    }, { timezone: "Asia/Kolkata" });
+    console.log("Follow-up notifiers scheduled via node-cron — daily 9:00 AM digest + every 5min exact-time alert + smart inactive nudges (11:30 AM & 5:30 PM) + 8:00 PM owner summary");
 }
 //# sourceMappingURL=followupNotifier.js.map

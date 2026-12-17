@@ -6,6 +6,7 @@ import makeWASocket, {
   generateWAMessageFromContent,
   fetchLatestBaileysVersion,
   Browsers,
+  downloadMediaMessage,
 } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import P from 'pino';
@@ -487,7 +488,46 @@ export async function startWhatsApp(tenantIdInput?: string): Promise<void> {
             continue;
           }
 
-          const text = extractMessageText(msg.message);
+          let text = extractMessageText(msg.message);
+
+          // Voice note / Audio message transcription via Gemini / Whisper
+          if (!text) {
+            let innerMsg: any = msg.message;
+            if (innerMsg.ephemeralMessage?.message) innerMsg = innerMsg.ephemeralMessage.message;
+            if (innerMsg.viewOnceMessage?.message) innerMsg = innerMsg.viewOnceMessage.message;
+            if (innerMsg.viewOnceMessageV2?.message) innerMsg = innerMsg.viewOnceMessageV2.message;
+
+            if (innerMsg?.audioMessage) {
+              const durationSec = Number(innerMsg.audioMessage.seconds || 0);
+              if (durationSec > 180) {
+                text = '[Voice Note - Unclear Audio]';
+              } else {
+                try {
+                  const audioBuffer = await downloadMediaMessage(
+                    msg,
+                    'buffer',
+                    {},
+                    {
+                      reuploadRequest: sock.updateMediaMessage,
+                      logger: P({ level: 'silent' }) as any,
+                    }
+                  );
+                  const { transcribeAudioBuffer } = await import('./audioTranscriptionService');
+                  const transcript = await transcribeAudioBuffer(audioBuffer, innerMsg.audioMessage.mimetype);
+                  if (transcript) {
+                    text = transcript;
+                    console.log(`[Baileys][${tenantId}] 🎙️ Voice note transcribed (${durationSec}s): "${text}"`);
+                  } else {
+                    text = '[Voice Note - Unclear Audio]';
+                  }
+                } catch (audioErr: any) {
+                  console.warn(`[Baileys][${tenantId}] Voice note download/transcribe warning:`, audioErr?.message || audioErr);
+                  text = '[Voice Note - Unclear Audio]';
+                }
+              }
+            }
+          }
+
           console.log(`[Baileys][${tenantId}] 📩 Incoming WhatsApp from ${phoneJid} (Raw: ${remoteJid}): "${text ?? '[media/action]'}"`);
 
           incomingMessageHandler?.(phoneJid, text, msg, tenantId);

@@ -622,6 +622,10 @@ function registerChatbot() {
                 return;
             }
             console.log(`[Chatbot][${tenantId || 'master'}] Incoming message from ${chatKey}${lidJid ? ` (LID: ${lidJid})` : ''}: "${text ?? ''}"`);
+            if (text === '[Voice Note - Unclear Audio]') {
+                await (0, baileysService_1.sendText)(chatKey, 'Sorry, I could not hear that voice note clearly. Could you please type your question or send a clearer audio message? 🙏', tenantId);
+                return;
+            }
             const resolvedTenantId = (tenantId && tenantId !== 'master') ? tenantId : undefined;
             let lead = await findLeadByPhone(normPhone || chatKey, resolvedTenantId, lidJid);
             if (!lead) {

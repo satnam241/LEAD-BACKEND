@@ -7,6 +7,7 @@ import {
   checkAndNudgeInactiveLeads,
   sendExactAlertForLead,
 } from '../services/followupNotifier';
+import { sendAllDailyOwnerSummaries } from '../services/dailySummaryService';
 
 export function startFollowupWorker() {
   return createRegisteredWorker<FollowupJobData>(
@@ -23,6 +24,10 @@ export function startFollowupWorker() {
 
         case 'inactive-nudges':
           await checkAndNudgeInactiveLeads();
+          break;
+
+        case 'daily-owner-summary':
+          await sendAllDailyOwnerSummaries();
           break;
 
         case 'exact-followup-alert': {

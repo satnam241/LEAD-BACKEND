@@ -4,6 +4,7 @@ import { adminAuth, AuthenticatedRequest } from '../middleware/adminAuth';
 import { getNotifications } from '../controllers/admin.controller';
 import PushSubscription from '../models/pushSubscription.model';
 import { dispatchRealtimeAlert, getVapidPublicKey } from '../services/notificationDispatcher';
+import { dispatchDailySummaryForTenant } from '../services/dailySummaryService';
 
 const router = Router();
 
@@ -92,6 +93,16 @@ router.post('/test', adminAuth, async (req: AuthenticatedRequest, res: Response)
     res.json({ success: true, message: 'Test notification dispatched' });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Test dispatch failed' });
+  }
+});
+
+router.post('/daily-summary/test', adminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const agencyName = req.tenant?.name || 'Lead CRM';
+    const result = await dispatchDailySummaryForTenant(req.tenantId || null, agencyName);
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Daily summary dispatch failed' });
   }
 });
 

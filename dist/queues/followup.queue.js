@@ -19,6 +19,7 @@ async function registerFollowupSchedulers() {
     await queue.upsertJobScheduler('followup-daily-digest', { pattern: '0 9 * * *', tz: 'Asia/Kolkata' }, { name: 'daily-digest', data: {} });
     await queue.upsertJobScheduler('followup-exact-sweep', { pattern: '*/5 * * * *', tz: 'Asia/Kolkata' }, { name: 'exact-time-sweep', data: {} });
     await queue.upsertJobScheduler('followup-inactive-nudges', { pattern: '30 11,17 * * *', tz: 'Asia/Kolkata' }, { name: 'inactive-nudges', data: {} });
+    await queue.upsertJobScheduler('followup-daily-owner-summary', { pattern: '0 20 * * *', tz: 'Asia/Kolkata' }, { name: 'daily-owner-summary', data: {} });
     return true;
 }
 /**
