@@ -1,4 +1,5 @@
 import { v2 as cloudinary, UploadApiResponse } from 'cloudinary';
+import axios from 'axios';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
@@ -341,4 +342,59 @@ export async function deleteFromCloudinaryByUrl(url?: string): Promise<boolean> 
     console.warn(`[Cloudinary] Failed to delete asset (${url}):`, err?.message || err);
     return false;
   }
+}
+
+/**
+ * Fetches a PDF buffer from local uploads or Cloudinary (with signed URL fallback
+ * if direct delivery is blocked for raw/pdf assets).
+ */
+export async function fetchPdfBufferFromMediaUrl(rawUrl: string): Promise<Buffer> {
+  const cleanUrl = rawUrl.trim();
+  const localPath = resolveLocalUploadPath(cleanUrl);
+  if (localPath) {
+    return fs.readFileSync(localPath);
+  }
+
+  if (!isCloudinaryUrl(cleanUrl)) {
+    throw new Error('Only Cloudinary or local upload PDFs are allowed for inline preview');
+  }
+
+  try {
+    const directRes = await axios.get(cleanUrl, {
+      responseType: 'arraybuffer',
+      timeout: 30000,
+      maxContentLength: 50 * 1024 * 1024,
+    });
+    if (directRes.data && directRes.data.byteLength > 0) {
+      return Buffer.from(directRes.data);
+    }
+  } catch (directErr: any) {
+    // Fallback to signed Cloudinary download URL if direct PDF/raw delivery is restricted
+    if (isCloudinaryConfigured()) {
+      const parsed = new URL(cleanUrl);
+      const match = parsed.pathname.match(/^\/[^/]+\/(image|video|raw)\/upload\/(?:v\d+\/)?(.+)$/i);
+      if (match) {
+        const resourceType = match[1].toLowerCase() as 'image' | 'video' | 'raw';
+        let publicId = decodeURIComponent(match[2]);
+        if (resourceType !== 'raw') {
+          publicId = publicId.replace(/\.[^/.]+$/, '');
+        }
+        const signedUrl = cloudinary.utils.private_download_url(publicId, 'pdf', {
+          resource_type: resourceType,
+          expires_at: Math.floor(Date.now() / 1000) + 300,
+        });
+        const signedRes = await axios.get(signedUrl, {
+          responseType: 'arraybuffer',
+          timeout: 30000,
+          maxContentLength: 50 * 1024 * 1024,
+        });
+        if (signedRes.data && signedRes.data.byteLength > 0) {
+          return Buffer.from(signedRes.data);
+        }
+      }
+    }
+    throw directErr;
+  }
+
+  throw new Error('Empty PDF response received');
 }

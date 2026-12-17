@@ -65,6 +65,28 @@ const fs_1 = __importDefault(require("fs"));
 const axios_1 = __importDefault(require("axios"));
 const redis_1 = require("../config/redis");
 const realtimeService_1 = require("./realtimeService");
+// Cached WhatsApp Web version to avoid stale bundled protocol rejections
+let cachedWaVersion = null;
+async function resolveWaVersion() {
+    const now = Date.now();
+    if (cachedWaVersion && now - cachedWaVersion.fetchedAt < 6 * 3600 * 1000) {
+        return cachedWaVersion.version;
+    }
+    try {
+        const res = await Promise.race([
+            (0, baileys_1.fetchLatestBaileysVersion)(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('WA version fetch timeout')), 5000)),
+        ]);
+        if (res?.version && Array.isArray(res.version)) {
+            cachedWaVersion = { version: res.version, fetchedAt: now };
+            return res.version;
+        }
+    }
+    catch (err) {
+        console.warn('[Baileys] Using bundled WA version fallback:', err?.message || err);
+    }
+    return cachedWaVersion?.version;
+}
 // In-Memory Multi-Tenant Session Registry
 const sessions = new Map();
 let incomingMessageHandler = null;
@@ -324,35 +346,56 @@ async function startWhatsApp(tenantIdInput) {
         };
         sessions.set(tenantId, session);
     }
+    if (session.reconnectTimer) {
+        clearTimeout(session.reconnectTimer);
+        session.reconnectTimer = null;
+    }
     if (session.isConnecting) {
-        console.log(`[Baileys][${tenantId}] Connection attempt already in progress, skipping duplicate call.`);
-        return;
+        const elapsed = Date.now() - (session.connectingStartedAt || 0);
+        if (elapsed < 25000) {
+            console.log(`[Baileys][${tenantId}] Connection attempt already in progress, skipping duplicate call.`);
+            return;
+        }
+        console.warn(`[Baileys][${tenantId}] Previous connection attempt timed out (${elapsed}ms), restarting socket...`);
     }
     session.isConnecting = true;
+    session.connectingStartedAt = Date.now();
+    session.connectionStatus = 'connecting';
     try {
-        const { state, saveCreds } = await (0, baileys_1.useMultiFileAuthState)(session.authFolder);
+        const [{ state, saveCreds }, waVersion] = await Promise.all([
+            (0, baileys_1.useMultiFileAuthState)(session.authFolder),
+            resolveWaVersion(),
+        ]);
         if (session.sock) {
+            const oldSock = session.sock;
+            session.sock = null;
             try {
-                session.sock.ev.removeAllListeners('connection.update');
-                session.sock.ev.removeAllListeners('creds.update');
-                session.sock.ev.removeAllListeners('messages.upsert');
-                session.sock.ev.removeAllListeners('messages.update');
-                session.sock.ev.removeAllListeners('message-receipt.update');
+                oldSock.ev.removeAllListeners('connection.update');
+                oldSock.ev.removeAllListeners('creds.update');
+                oldSock.ev.removeAllListeners('messages.upsert');
+                oldSock.ev.removeAllListeners('messages.update');
+                oldSock.ev.removeAllListeners('message-receipt.update');
+                oldSock.end(undefined);
             }
             catch { }
         }
         const sock = (0, baileys_1.default)({
+            ...(waVersion ? { version: waVersion } : {}),
             auth: state,
+            browser: baileys_1.Browsers.ubuntu('Chrome'),
             logger: (0, pino_1.default)({ level: 'silent' }),
             printQRInTerminal: tenantId === 'master',
             defaultQueryTimeoutMs: 60000,
         });
         session.sock = sock;
         sock.ev.on('connection.update', async (update) => {
+            if (session?.sock !== sock)
+                return;
             const { connection, lastDisconnect, qr } = update;
             if (qr) {
                 session.latestQrDataUrl = await qrcode_1.default.toDataURL(qr);
                 session.connectionStatus = 'connecting';
+                session.isConnecting = false;
                 console.log(`[Baileys][${tenantId}] 📱 New QR code generated. Please scan with WhatsApp.`);
                 (0, realtimeService_1.emitToTenant)(tenantId, 'wa:status', {
                     status: 'connecting',
@@ -404,6 +447,8 @@ async function startWhatsApp(tenantIdInput) {
                     if (session.reconnectTimer)
                         clearTimeout(session.reconnectTimer);
                     session.reconnectTimer = setTimeout(() => {
+                        if (session)
+                            session.reconnectTimer = null;
                         startWhatsApp(tenantId).catch(err => console.error(`[Baileys][${tenantId}] Reconnect error:`, err));
                     }, 3000);
                 }
@@ -430,6 +475,8 @@ async function startWhatsApp(tenantIdInput) {
                     if (session.reconnectTimer)
                         clearTimeout(session.reconnectTimer);
                     session.reconnectTimer = setTimeout(() => {
+                        if (session)
+                            session.reconnectTimer = null;
                         startWhatsApp(tenantId).catch(err => console.error(`[Baileys][${tenantId}] Restart error after logout:`, err));
                     }, 1500);
                 }
@@ -558,7 +605,7 @@ async function startAllConnectedTenantSessions() {
 function getConnectionStatus(tenantIdInput) {
     const tid = resolveTenantId(tenantIdInput);
     let session = sessions.get(tid);
-    if (!session) {
+    if (!session || (session.connectionStatus === 'close' && !session.isConnecting && !session.reconnectTimer)) {
         startWhatsApp(tid).catch(err => console.error(`[Baileys] Error starting on-demand session for ${tid}:`, err));
         session = sessions.get(tid);
     }
@@ -876,12 +923,22 @@ async function resetWhatsAppSession(tenantIdInput) {
     const session = sessions.get(tenantId);
     try {
         console.log(`[Baileys][${tenantId}] 🔄 Resetting WhatsApp session and clearing auth credentials...`);
+        if (session?.reconnectTimer) {
+            clearTimeout(session.reconnectTimer);
+            session.reconnectTimer = null;
+        }
         if (session?.sock) {
+            const oldSock = session.sock;
+            session.sock = null;
             try {
-                session.sock.end(undefined);
+                oldSock.ev.removeAllListeners('connection.update');
+                oldSock.ev.removeAllListeners('creds.update');
+                oldSock.ev.removeAllListeners('messages.upsert');
+                oldSock.ev.removeAllListeners('messages.update');
+                oldSock.ev.removeAllListeners('message-receipt.update');
+                oldSock.end(undefined);
             }
             catch { }
-            session.sock = null;
         }
         if (session) {
             session.connectionStatus = 'connecting';
@@ -902,10 +959,9 @@ async function resetWhatsAppSession(tenantIdInput) {
             }
             catch { }
         }
-        setTimeout(() => {
-            startWhatsApp(tenantId).catch(err => console.error(`[Baileys][${tenantId}] Start after reset error:`, err));
-        }, 1000);
-        return { success: true, message: 'Session reset initiated. Scan the new QR code in settings.' };
+        // Start new session immediately and allow brief window for initial QR emission
+        startWhatsApp(tenantId).catch(err => console.error(`[Baileys][${tenantId}] Start after reset error:`, err));
+        return { success: true, message: 'Session reset initiated. Scan the new QR code.' };
     }
     catch (err) {
         return { success: false, message: err.message };

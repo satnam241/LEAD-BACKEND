@@ -8,12 +8,14 @@ import {
   deactivateProject,
   uploadProjectMedia,
   deleteProjectMedia,
+  previewProjectPdf,
 } from '../controllers/project.controller';
 import { uploadMedia } from '../middleware/upload';
 
 const router = Router();
 
 router.get('/', adminAuth, listProjects);
+router.get('/pdf-preview', adminAuth, previewProjectPdf);
 router.get('/:id', adminAuth, getProjectById);
 router.post('/', adminAuth, createProject);
 router.put('/:id', adminAuth, updateProject);

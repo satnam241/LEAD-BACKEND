@@ -6,6 +6,7 @@ import { invalidateProjectAiCache } from '../services/aiCacheService';
 import {
   deleteFromCloudinaryByUrl,
   ensureMediaOnCloudinary,
+  fetchPdfBufferFromMediaUrl,
   getProjectCloudinaryFolder,
   inferCloudinaryResourceType,
   isCloudinaryConfigured,
@@ -475,5 +476,25 @@ export async function deactivateProject(req: Request, res: Response): Promise<vo
     res.json({ success: true, project, message: `Project ${project.isActive ? 'activated' : 'deactivated'}` });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Failed to change project status' });
+  }
+}
+
+// GET /api/projects/pdf-preview?url=... - Inline PDF proxy for Cloudinary raw/restricted PDFs
+export async function previewProjectPdf(req: Request, res: Response): Promise<void> {
+  try {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({ success: false, error: 'Missing url query parameter' });
+      return;
+    }
+
+    const pdfBuffer = await fetchPdfBufferFromMediaUrl(rawUrl);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'inline; filename="brochure.pdf"');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.send(pdfBuffer);
+  } catch (err: any) {
+    console.warn('[Project PDF Preview] Error:', err?.message || err);
+    res.status(502).json({ success: false, error: err?.message || 'Failed to load PDF preview' });
   }
 }

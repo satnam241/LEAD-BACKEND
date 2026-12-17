@@ -4,6 +4,8 @@ import makeWASocket, {
   WASocket,
   proto,
   generateWAMessageFromContent,
+  fetchLatestBaileysVersion,
+  Browsers,
 } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import P from 'pino';
@@ -22,8 +24,31 @@ export interface TenantSession {
   latestQrDataUrl: string | null;
   connectionStatus: 'connecting' | 'open' | 'close';
   isConnecting: boolean;
+  connectingStartedAt?: number;
   reconnectTimer: NodeJS.Timeout | null;
   phoneNumber?: string;
+}
+
+// Cached WhatsApp Web version to avoid stale bundled protocol rejections
+let cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
+async function resolveWaVersion(): Promise<[number, number, number] | undefined> {
+  const now = Date.now();
+  if (cachedWaVersion && now - cachedWaVersion.fetchedAt < 6 * 3600 * 1000) {
+    return cachedWaVersion.version;
+  }
+  try {
+    const res = await Promise.race([
+      fetchLatestBaileysVersion(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('WA version fetch timeout')), 5000)),
+    ]);
+    if (res?.version && Array.isArray(res.version)) {
+      cachedWaVersion = { version: res.version, fetchedAt: now };
+      return res.version;
+    }
+  } catch (err: any) {
+    console.warn('[Baileys] Using bundled WA version fallback:', err?.message || err);
+  }
+  return cachedWaVersion?.version;
 }
 
 // In-Memory Multi-Tenant Session Registry
@@ -298,27 +323,46 @@ export async function startWhatsApp(tenantIdInput?: string): Promise<void> {
     sessions.set(tenantId, session);
   }
 
+  if (session.reconnectTimer) {
+    clearTimeout(session.reconnectTimer);
+    session.reconnectTimer = null;
+  }
+
   if (session.isConnecting) {
-    console.log(`[Baileys][${tenantId}] Connection attempt already in progress, skipping duplicate call.`);
-    return;
+    const elapsed = Date.now() - (session.connectingStartedAt || 0);
+    if (elapsed < 25000) {
+      console.log(`[Baileys][${tenantId}] Connection attempt already in progress, skipping duplicate call.`);
+      return;
+    }
+    console.warn(`[Baileys][${tenantId}] Previous connection attempt timed out (${elapsed}ms), restarting socket...`);
   }
   session.isConnecting = true;
+  session.connectingStartedAt = Date.now();
+  session.connectionStatus = 'connecting';
 
   try {
-    const { state, saveCreds } = await useMultiFileAuthState(session.authFolder);
+    const [{ state, saveCreds }, waVersion] = await Promise.all([
+      useMultiFileAuthState(session.authFolder),
+      resolveWaVersion(),
+    ]);
 
     if (session.sock) {
+      const oldSock = session.sock;
+      session.sock = null;
       try {
-        session.sock.ev.removeAllListeners('connection.update');
-        session.sock.ev.removeAllListeners('creds.update');
-        session.sock.ev.removeAllListeners('messages.upsert');
-        session.sock.ev.removeAllListeners('messages.update');
-        session.sock.ev.removeAllListeners('message-receipt.update');
+        oldSock.ev.removeAllListeners('connection.update');
+        oldSock.ev.removeAllListeners('creds.update');
+        oldSock.ev.removeAllListeners('messages.upsert');
+        oldSock.ev.removeAllListeners('messages.update');
+        oldSock.ev.removeAllListeners('message-receipt.update');
+        oldSock.end(undefined);
       } catch {}
     }
 
     const sock = makeWASocket({
+      ...(waVersion ? { version: waVersion } : {}),
       auth: state,
+      browser: Browsers.ubuntu('Chrome'),
       logger: P({ level: 'silent' }) as any,
       printQRInTerminal: tenantId === 'master',
       defaultQueryTimeoutMs: 60000,
@@ -326,11 +370,13 @@ export async function startWhatsApp(tenantIdInput?: string): Promise<void> {
     session.sock = sock;
 
     sock.ev.on('connection.update', async update => {
+      if (session?.sock !== sock) return;
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
         session!.latestQrDataUrl = await QRCode.toDataURL(qr);
         session!.connectionStatus = 'connecting';
+        session!.isConnecting = false;
         console.log(`[Baileys][${tenantId}] 📱 New QR code generated. Please scan with WhatsApp.`);
         emitToTenant(tenantId, 'wa:status', {
           status: 'connecting',
@@ -384,6 +430,7 @@ export async function startWhatsApp(tenantIdInput?: string): Promise<void> {
         if (!loggedOut) {
           if (session!.reconnectTimer) clearTimeout(session!.reconnectTimer);
           session!.reconnectTimer = setTimeout(() => {
+            if (session) session.reconnectTimer = null;
             startWhatsApp(tenantId).catch(err => console.error(`[Baileys][${tenantId}] Reconnect error:`, err));
           }, 3000);
         } else {
@@ -406,6 +453,7 @@ export async function startWhatsApp(tenantIdInput?: string): Promise<void> {
           }
           if (session!.reconnectTimer) clearTimeout(session!.reconnectTimer);
           session!.reconnectTimer = setTimeout(() => {
+            if (session) session.reconnectTimer = null;
             startWhatsApp(tenantId).catch(err => console.error(`[Baileys][${tenantId}] Restart error after logout:`, err));
           }, 1500);
         }
@@ -546,7 +594,7 @@ export function getConnectionStatus(tenantIdInput?: string): { status: string; q
   const tid = resolveTenantId(tenantIdInput);
   let session = sessions.get(tid);
 
-  if (!session) {
+  if (!session || (session.connectionStatus === 'close' && !session.isConnecting && !session.reconnectTimer)) {
     startWhatsApp(tid).catch(err => console.error(`[Baileys] Error starting on-demand session for ${tid}:`, err));
     session = sessions.get(tid);
   }
@@ -926,11 +974,21 @@ export async function resetWhatsAppSession(tenantIdInput?: string): Promise<{ su
   const session = sessions.get(tenantId);
   try {
     console.log(`[Baileys][${tenantId}] 🔄 Resetting WhatsApp session and clearing auth credentials...`);
+    if (session?.reconnectTimer) {
+      clearTimeout(session.reconnectTimer);
+      session.reconnectTimer = null;
+    }
     if (session?.sock) {
-      try {
-        session.sock.end(undefined);
-      } catch {}
+      const oldSock = session.sock;
       session.sock = null;
+      try {
+        oldSock.ev.removeAllListeners('connection.update');
+        oldSock.ev.removeAllListeners('creds.update');
+        oldSock.ev.removeAllListeners('messages.upsert');
+        oldSock.ev.removeAllListeners('messages.update');
+        oldSock.ev.removeAllListeners('message-receipt.update');
+        oldSock.end(undefined);
+      } catch {}
     }
     if (session) {
       session.connectionStatus = 'connecting';
@@ -953,11 +1011,10 @@ export async function resetWhatsAppSession(tenantIdInput?: string): Promise<{ su
       } catch {}
     }
 
-    setTimeout(() => {
-      startWhatsApp(tenantId).catch(err => console.error(`[Baileys][${tenantId}] Start after reset error:`, err));
-    }, 1000);
+    // Start new session immediately and allow brief window for initial QR emission
+    startWhatsApp(tenantId).catch(err => console.error(`[Baileys][${tenantId}] Start after reset error:`, err));
 
-    return { success: true, message: 'Session reset initiated. Scan the new QR code in settings.' };
+    return { success: true, message: 'Session reset initiated. Scan the new QR code.' };
   } catch (err) {
     return { success: false, message: (err as Error).message };
   }

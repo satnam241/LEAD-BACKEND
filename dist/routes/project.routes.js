@@ -6,6 +6,7 @@ const project_controller_1 = require("../controllers/project.controller");
 const upload_1 = require("../middleware/upload");
 const router = (0, express_1.Router)();
 router.get('/', adminAuth_1.adminAuth, project_controller_1.listProjects);
+router.get('/pdf-preview', adminAuth_1.adminAuth, project_controller_1.previewProjectPdf);
 router.get('/:id', adminAuth_1.adminAuth, project_controller_1.getProjectById);
 router.post('/', adminAuth_1.adminAuth, project_controller_1.createProject);
 router.put('/:id', adminAuth_1.adminAuth, project_controller_1.updateProject);
