@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import Project from '../models/project.model';
 import { getTenantFilter } from '../middleware/adminAuth';
 import { cleanupTempFiles } from '../middleware/upload';
+import { invalidateProjectAiCache } from '../services/aiCacheService';
 import {
   deleteFromCloudinaryByUrl,
   ensureMediaOnCloudinary,
@@ -326,6 +327,7 @@ export async function uploadProjectMedia(req: Request, res: Response): Promise<v
     }
 
     await project.save();
+    await invalidateProjectAiCache(String(project._id), project.tenantId ? String(project.tenantId) : null);
     res.json({
       success: true,
       message: 'Project media uploaded to Cloudinary and saved successfully',
@@ -446,6 +448,9 @@ export async function updateProject(req: Request, res: Response): Promise<void> 
     }
 
     const project = await Project.findOneAndUpdate({ _id: id, ...tenantFilter }, updateData, { new: true });
+    if (project) {
+      await invalidateProjectAiCache(String(project._id), project.tenantId ? String(project.tenantId) : null);
+    }
     res.json({ success: true, project });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Failed to update project' });
@@ -465,6 +470,7 @@ export async function deactivateProject(req: Request, res: Response): Promise<vo
 
     project.isActive = !project.isActive;
     await project.save();
+    await invalidateProjectAiCache(String(project._id), project.tenantId ? String(project.tenantId) : null);
 
     res.json({ success: true, project, message: `Project ${project.isActive ? 'activated' : 'deactivated'}` });
   } catch (err: any) {

@@ -4,6 +4,17 @@ import Plan from "../models/plan.model";
 import Lead from "../models/lead.model";
 import Project from "../models/project.model";
 import { sendEmail } from "./emailService";
+import { cacheGetJson, cacheSetJson, cacheDel, cacheDelPattern } from "../config/redis";
+
+const TENANT_LIMITS_TTL_SEC = 300; // 5 minutes
+
+export async function invalidateTenantLimitCache(tenantId: string | Types.ObjectId): Promise<void> {
+  await cacheDel(`cache:tenant:limits:${String(tenantId)}`);
+}
+
+export async function invalidateAllTenantLimitCaches(): Promise<void> {
+  await cacheDelPattern("cache:tenant:limits:*");
+}
 
 export interface BillingCycleInfo {
   cycleStart: Date;
@@ -47,7 +58,38 @@ export function getBillingCycleRange(startDate?: Date): BillingCycleInfo {
  * this function automatically pulls the latest limits directly from the Plan.
  */
 export async function getTenantEffectiveLimits(tenantId: string | Types.ObjectId) {
-  const tenant = await Tenant.findById(tenantId);
+  const cacheKey = `cache:tenant:limits:${String(tenantId)}`;
+  const cached = await cacheGetJson<{
+    tenant: any;
+    planName: string;
+    cycleStart: string;
+    cycleEnd: string;
+    limits: {
+      maxLeads: number;
+      maxProjects: number;
+      maxCampaigns: number;
+      aiBotEnabled: boolean;
+      fbIntegrationEnabled: boolean;
+      customGoogleCalendar: boolean;
+    };
+  }>(cacheKey);
+
+  if (cached && cached.tenant) {
+    if (cached.tenant?.subscription?.lastLimitWarningSentAt) {
+      cached.tenant.subscription.lastLimitWarningSentAt = new Date(
+        cached.tenant.subscription.lastLimitWarningSentAt
+      );
+    }
+    return {
+      tenant: cached.tenant,
+      planName: cached.planName,
+      cycleStart: new Date(cached.cycleStart),
+      cycleEnd: new Date(cached.cycleEnd),
+      limits: cached.limits,
+    };
+  }
+
+  const tenant = await Tenant.findById(tenantId).lean();
   if (!tenant) return null;
 
   let maxLeads = tenant.subscription?.limits?.maxLeads ?? 500;
@@ -76,7 +118,7 @@ export async function getTenantEffectiveLimits(tenantId: string | Types.ObjectId
 
   const { cycleStart, cycleEnd } = getBillingCycleRange(tenant.subscription?.startDate);
 
-  return {
+  const result = {
     tenant,
     planName,
     cycleStart,
@@ -90,6 +132,9 @@ export async function getTenantEffectiveLimits(tenantId: string | Types.ObjectId
       customGoogleCalendar,
     },
   };
+
+  await cacheSetJson(cacheKey, result, TENANT_LIMITS_TTL_SEC);
+  return result;
 }
 
 /**
@@ -224,6 +269,7 @@ export async function checkAndSendLeadLimitNotification(tenantId: string | Types
       await Tenant.findByIdAndUpdate(tenant._id, {
         $set: { "subscription.lastLimitWarningTier": 0 },
       });
+      await invalidateTenantLimitCache(tenant._id);
     }
 
     // 100% Critical Alert
@@ -283,6 +329,7 @@ export async function checkAndSendLeadLimitNotification(tenantId: string | Types
           "subscription.lastLimitWarningSentAt": new Date(),
         },
       });
+      await invalidateTenantLimitCache(tenant._id);
       return;
     }
 
@@ -343,6 +390,7 @@ export async function checkAndSendLeadLimitNotification(tenantId: string | Types
           "subscription.lastLimitWarningSentAt": new Date(),
         },
       });
+      await invalidateTenantLimitCache(tenant._id);
     }
   } catch (err: any) {
     console.error("⚠️ Error checking/sending lead limit notification:", err?.message || err);

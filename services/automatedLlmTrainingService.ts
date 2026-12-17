@@ -2,9 +2,19 @@ import axios from 'axios';
 import LLMTrainingLog from '../models/llmTrainingLog.model';
 import Project from '../models/project.model';
 import LearnedQuestion from '../models/learnedQuestion.model';
+import {
+  acquireDistributedLock,
+  releaseDistributedLock,
+  cacheGetJson,
+  cacheSetJson,
+  isRedisReady,
+} from '../config/redis';
+import { registerTrainingScheduler } from '../queues/training.queue';
 
 const SHARESAMPATTI_BASE = (process.env.SHARESAMPATTI_LLM_URL || process.env.LLM_BASE_URL || 'https://llm.sharesampatti.com').replace(/\/v1\/?$/, '').replace(/\/+$/, '');
 const AUTO_SYNC_INTERVAL_MS = parseInt(process.env.SHARESAMPATTI_SYNC_INTERVAL_MINS || '30', 10) * 60 * 1000;
+const TRAINING_SYNC_LOCK_KEY = 'lock:llm:training-sync';
+const LAST_SYNC_CACHE_KEY = 'llm:training:last_sync';
 
 let lastSyncTimestamp: Date | null = null;
 let syncInProgress = false;
@@ -149,6 +159,11 @@ export async function syncTrainingToSharesampatti(): Promise<{
     return { success: false, syncedCount: 0, message: 'Sync already in progress' };
   }
 
+  const lockAcquired = await acquireDistributedLock(TRAINING_SYNC_LOCK_KEY, 300);
+  if (!lockAcquired) {
+    return { success: false, syncedCount: 0, message: 'Sync already running on another worker' };
+  }
+
   syncInProgress = true;
   try {
     const { online, model } = await checkSharesampattiOnline();
@@ -213,6 +228,7 @@ export async function syncTrainingToSharesampatti(): Promise<{
     }
 
     lastSyncTimestamp = now;
+    await cacheSetJson(LAST_SYNC_CACHE_KEY, now.toISOString(), 7 * 24 * 3600);
     syncInProgress = false;
 
     console.log(`[Auto-Train Sync] ✅ Synced ${dataset.conversationCount} records in DB. Remote API reached: ${pushedToRemote}`);
@@ -227,6 +243,8 @@ export async function syncTrainingToSharesampatti(): Promise<{
     syncInProgress = false;
     console.error('[Auto-Train Sync] ❌ Error syncing training data:', err?.message || err);
     return { success: false, syncedCount: 0, message: err?.message || 'Sync failed' };
+  } finally {
+    await releaseDistributedLock(TRAINING_SYNC_LOCK_KEY);
   }
 }
 
@@ -234,12 +252,15 @@ export async function syncTrainingToSharesampatti(): Promise<{
  * Returns live training sync stats for dashboard and APIs
  */
 export async function getSharesampattiSyncStats(): Promise<SharesampattiSyncStats> {
-  const [onlineInfo, totalInDb, syncedToSharesampatti, pendingSync] = await Promise.all([
+  const [onlineInfo, totalInDb, syncedToSharesampatti, pendingSync, cachedLastSync] = await Promise.all([
     checkSharesampattiOnline(),
     LLMTrainingLog.countDocuments(),
     LLMTrainingLog.countDocuments({ isSyncedToSharesampatti: true }),
     LLMTrainingLog.countDocuments({ isSyncedToSharesampatti: false }),
+    cacheGetJson<string>(LAST_SYNC_CACHE_KEY),
   ]);
+
+  const resolvedLastSync = lastSyncTimestamp || (cachedLastSync ? new Date(cachedLastSync) : null);
 
   return {
     serverUrl: SHARESAMPATTI_BASE,
@@ -248,22 +269,33 @@ export async function getSharesampattiSyncStats(): Promise<SharesampattiSyncStat
     totalInDb,
     syncedToSharesampatti,
     pendingSync,
-    lastSyncedAt: lastSyncTimestamp,
+    lastSyncedAt: resolvedLastSync,
   };
 }
 
 /**
  * Starts automated periodic background scheduler that keeps llm.sharesampatti.com synced
  */
-export function startAutomatedTrainingScheduler(): void {
+export async function startAutomatedTrainingScheduler(): Promise<void> {
   console.log(`[Auto-Train Scheduler] 🤖 Starting automated training sync service for llm.sharesampatti.com (every ${AUTO_SYNC_INTERVAL_MS / 60000} mins)...`);
 
-  // Initial sync check 15 seconds after boot
+  if (isRedisReady()) {
+    try {
+      const scheduled = await registerTrainingScheduler(AUTO_SYNC_INTERVAL_MS);
+      if (scheduled) {
+        console.log('[Auto-Train Scheduler] ✅ Registered BullMQ repeatable training sync job.');
+        return;
+      }
+    } catch (err: any) {
+      console.warn('[Auto-Train Scheduler] BullMQ registration failed, falling back to setInterval:', err?.message || err);
+    }
+  }
+
+  // Fallback when Redis is not configured
   setTimeout(() => {
     syncTrainingToSharesampatti().catch(() => {});
   }, 15000);
 
-  // Periodic cron interval
   if (syncTimer) clearInterval(syncTimer);
   syncTimer = setInterval(() => {
     syncTrainingToSharesampatti().catch(() => {});

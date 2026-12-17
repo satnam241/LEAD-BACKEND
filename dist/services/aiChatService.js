@@ -50,6 +50,10 @@ exports.buildMessages = buildMessages;
 exports.generateReply = generateReply;
 const llmService_1 = require("./llmService");
 const projectKnowledgeService_1 = require("./projectKnowledgeService");
+const aiToolsService_1 = require("./aiToolsService");
+const aiCacheService_1 = require("./aiCacheService");
+const notificationDispatcher_1 = require("./notificationDispatcher");
+const followup_queue_1 = require("../queues/followup.queue");
 const conversationMessage_model_1 = __importDefault(require("../models/conversationMessage.model"));
 const conversationState_model_1 = __importDefault(require("../models/conversationState.model"));
 const lead_model_1 = __importDefault(require("../models/lead.model"));
@@ -598,9 +602,27 @@ async function buildMessages(leadId, projectId, currentMessage, contextNote, enf
             .map(([k, v]) => `${k}: ${v}`)
             .join(', ')
         : '';
+    const nowIST = new Date().toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        weekday: 'long',
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+    });
     const systemPrompt = `You are an elite, consultative Senior Real Estate Property Advisor assisting home buyers on WhatsApp.
 You represent our real estate firm "${agencyName}".
 Your mission is to provide deeply satisfying, accurate, consultative, and direct answers just like ChatGPT/OpenAI, strictly grounded in the database facts provided below.
+Current Date & Time (IST Asia/Kolkata): ${nowIST}.
+
+📅 LIVE CALENDAR & CRM TOOLS (SITE VISITS, FOLLOW-UPS & CALLS):
+- Whenever a buyer asks about visiting ("kya main kal visit ke liye aa sakta hoon?", "tomorrow 4 PM free hai?", "which slots are free?"), you MUST call \`check_calendar_availability\` FIRST before promising any slot.
+- Only call \`book_or_reschedule_site_visit\` AFTER confirming the slot is available and the buyer specified/confirmed a date and time. If their requested slot is busy, politely tell them and offer the free slots returned by the tool.
+- Whenever a buyer asks to schedule a phone call or follow-up ("kal 11 baje call karna", "parso follow-up rakh do"), call \`schedule_followup_or_call\`.
+- Whenever a buyer asks about their existing booking/schedule, call \`get_lead_current_schedule\`.
+- Never pretend you checked the calendar or booked a visit/follow-up without actually calling the tool!
 
 🔒 STRICT FIRM BOUNDARY & TENANT ISOLATION:
 - You work exclusively for "${agencyName}".
@@ -826,82 +848,55 @@ INSTRUCTION FOR AI: Thank the customer warmly for sharing their location. Let th
         sharedContactNote = `USER ACTION COMPLETED: The customer shared an alternate/contact person number (${sharedContact.name ? `Name: ${sharedContact.name}, ` : ''}Phone: ${sharedContact.phone}). It has been saved in the CRM for our team.
 INSTRUCTION FOR AI: Thank them for sharing ${sharedContact.name ? `${sharedContact.name}'s` : 'the'} contact details (${sharedContact.phone}). Confirm our Advisory Team at ${agencyName} has noted it and will coordinate accordingly (they can also reach our Advisory Team directly at ${salesPhoneForContact}). Keep your reply concise and strictly in [ ${lang.toUpperCase()} ].`;
     }
-    // ── A. SITE VISIT DETECTION & ENGINE ──
-    if (isSiteVisitIntent(text)) {
-        detectedIntent = 'site_visit';
-        const slot = parseSlotDateTime(text);
-        if (slot) {
-            detectedIntent = 'site_visit_confirmed';
-            const visitMessage = `Site Visit Booked via WhatsApp for ${projectDoc?.name || 'Property'}`;
-            // Update Lead DB
-            await lead_model_1.default.findByIdAndUpdate(lead._id, {
-                $set: {
-                    'followUp.date': slot.date,
-                    'followUp.recurrence': 'once',
-                    'followUp.message': visitMessage,
-                    'followUp.active': true,
-                    'followUp.whatsappOptIn': true,
-                    'followUp.overdueStatus': 'pending',
-                    'followUp.notifiedAt': null,
-                    interestLevel: 'hot',
-                    status: 'interested',
-                    updatedAt: new Date(),
-                },
-            });
-            // Google Calendar Integration (Background)
-            try {
-                let refreshToken = null;
-                if (lead.tenantId) {
-                    const Tenant = (await Promise.resolve().then(() => __importStar(require('../models/tenant.model')))).default;
-                    const tenant = await Tenant.findById(lead.tenantId).lean();
-                    if (tenant?.googleConfig?.isConnected && tenant.googleConfig?.refreshToken) {
-                        refreshToken = tenant.googleConfig.refreshToken;
-                    }
-                }
-                if (!refreshToken) {
-                    const Admin = (await Promise.resolve().then(() => __importStar(require('../models/admin.model')))).default;
-                    const admin = await Admin.findOne({
-                        'googleCalendar.isConnected': true,
-                        'googleCalendar.refreshToken': { $exists: true, $ne: '' },
-                    });
-                    refreshToken = admin?.googleCalendar?.refreshToken || null;
-                }
-                if (refreshToken) {
-                    const { createCalendarEvent } = await Promise.resolve().then(() => __importStar(require('./googleCalendar.service')));
-                    const updatedLead = await lead_model_1.default.findById(lead._id);
-                    const calEvent = await createCalendarEvent(refreshToken, updatedLead);
-                    if (calEvent?.id) {
-                        await lead_model_1.default.findByIdAndUpdate(lead._id, { $set: { 'followUp.googleEventId': calEvent.id } });
-                    }
-                }
-            }
-            catch (calErr) {
-                console.warn('[Site Visit] Google Calendar sync warning:', calErr?.message || calErr);
-            }
-            // Dual Support Email Notification (Background)
-            (0, emailService_1.sendSupportAlert)({
-                subject: `🏠 New Site Visit Booked: ${currentLead.fullName || 'Lead'} • ${slot.formattedSlot}`,
-                badge: '🏠 Site Visit Booked',
-                title: `Site Visit Booked for ${currentLead.fullName || 'Prospective Buyer'}`,
-                lead: currentLead,
-                project: projectDoc,
-                details: {
-                    'Scheduled Slot': slot.formattedSlot,
-                    'Property / Project': projectDoc?.name || 'Primary Property',
-                    'Location': projectDoc?.location || 'On File',
-                    'Budget Preference': currentLead.whatIsYourBudget || 'Not specified',
-                    'Unit Preference': currentLead.extraFields?.bhkPreference || 'Not specified',
-                    'Booking Channel': 'WhatsApp Interactive AI',
-                },
-                ctaText: 'Open Lead in CRM →',
-            }).catch(err => console.error('[Site Visit] Support alert error:', err));
-            siteVisitNote = `SYSTEM ACTION COMPLETED: The site visit has been officially confirmed in the CRM & Calendar for: "${slot.formattedSlot}" for "${projectDoc?.name || 'our project'}".
-INSTRUCTION FOR AI: Dynamically generate a warm, enthusiastic, professional confirmation message for this booked slot (${slot.formattedSlot}). Inform them that our Senior Relationship Manager will welcome them at the site to give a complete walkthrough. Tell them they can reply here for exact location directions or if they ever need to reschedule. Ground everything dynamically in [ ${lang.toUpperCase()} ].`;
+    // ── A. SITE VISIT / SCHEDULE / CALENDAR DETECTION ──
+    const isScheduleOrCallIntent = isSiteVisitIntent(text) ||
+        /(follow\s*up|followup|reschedule|free\s*slot|available\s*slot|slot\s*free|calendar|kya\s*(main|me)\s*(aaj|kal|parso).*(aa|visit|mil)|call\s*(kar|karna|kijiye|back|schedule).*(kal|parso|aaj|tomorrow|today|baje|am|pm)|mera\s*visit|meri\s*visit)/i.test(text);
+    if (isScheduleOrCallIntent) {
+        detectedIntent = isSiteVisitIntent(text) ? 'site_visit' : 'schedule_inquiry';
+        const activeProvider = (0, llmService_1.getActiveLLMClient)().provider;
+        // For cloud LLMs with tool-calling, let AI_CRM_TOOLS check Google Calendar + CRM availability live before booking!
+        if (activeProvider !== 'local') {
+            siteVisitNote = `LIVE CALENDAR & SCHEDULING REQUEST: The buyer is asking about availability, site visit booking/rescheduling, or scheduling a call/follow-up ("${text}").
+MANDATORY INSTRUCTION: Use \`check_calendar_availability\` FIRST to verify free slots in Google Calendar & CRM, and use \`book_or_reschedule_site_visit\` / \`schedule_followup_or_call\` / \`get_lead_current_schedule\` as appropriate before replying! Reply warmly in [ ${lang.toUpperCase()} ].`;
         }
         else {
-            detectedIntent = 'site_visit_inquiry';
-            siteVisitNote = `USER INTENT: The buyer wants to schedule a site visit for "${projectDoc?.name || 'our property'}", but has not mentioned a specific date or time.
-INSTRUCTION FOR AI: Warmly welcome their visit interest. Consultatively ask whether Saturday or Sunday works best for their schedule, and whether Morning (11:00 AM) or Evening (4:00 PM) is preferred.`;
+            // Fallback for local Llama without OpenAI tool-calling support
+            const slot = parseSlotDateTime(text);
+            if (slot) {
+                detectedIntent = 'site_visit_confirmed';
+                const visitMessage = `Site Visit Booked via WhatsApp for ${projectDoc?.name || 'Property'}`;
+                await lead_model_1.default.findByIdAndUpdate(lead._id, {
+                    $set: {
+                        'followUp.date': slot.date,
+                        'followUp.recurrence': 'once',
+                        'followUp.message': visitMessage,
+                        'followUp.active': true,
+                        'followUp.whatsappOptIn': true,
+                        'followUp.overdueStatus': 'pending',
+                        'followUp.notifiedAt': null,
+                        interestLevel: 'hot',
+                        status: 'interested',
+                        updatedAt: new Date(),
+                    },
+                });
+                await (0, followup_queue_1.scheduleExactFollowUpAlert)(String(lead._id), slot.date);
+                (0, notificationDispatcher_1.dispatchRealtimeAlert)({
+                    tenantId: tenantId ? String(tenantId) : null,
+                    leadId: String(lead._id),
+                    leadName: currentLead.fullName || 'Prospective Buyer',
+                    phone: currentLead.phone || phone || null,
+                    title: '🏠 Site Visit Booked via AI Chat',
+                    body: `${currentLead.fullName || 'Buyer'} booked a site visit for ${slot.formattedSlot}.`,
+                    category: 'visit_booked',
+                    priority: 'critical',
+                    sendWhatsAppToAdmin: true,
+                }).catch(() => { });
+                siteVisitNote = `SYSTEM ACTION COMPLETED: The site visit has been confirmed for "${slot.formattedSlot}" for "${projectDoc?.name || 'our project'}". Confirm warmly in [ ${lang.toUpperCase()} ].`;
+            }
+            else {
+                detectedIntent = 'site_visit_inquiry';
+                siteVisitNote = `USER INTENT: The buyer wants to schedule a visit/call for "${projectDoc?.name || 'our property'}". Ask for their preferred date and time in [ ${lang.toUpperCase()} ].`;
+            }
         }
     }
     // ── B. MEDIA DISPATCH ENGINE (Background delivery of Photos/Videos/Map) ──
@@ -977,6 +972,17 @@ INSTRUCTION FOR AI: Inform them that our team will send the detailed PDF brochur
         const hasSubstantiveQuestion = (0, projectKnowledgeService_1.isPropertyDetailsQuery)(text) ||
             /(price|pricing|rate|cost|budget|bhk|size|sqft|sq\.?\s*ft|gaj|plot|location|where|kahan|possession|rera|amenities|loan|emi|discount|payment)/i.test(text);
         if (!recentlyHandedOff) {
+            (0, notificationDispatcher_1.dispatchRealtimeAlert)({
+                tenantId: tenantId ? String(tenantId) : null,
+                leadId: String(lead._id),
+                leadName: currentLead.fullName || 'Lead',
+                phone: currentLead.phone || phone || null,
+                title: '📞 Callback / Contact Requested',
+                body: `${currentLead.fullName || 'Buyer'} asked: "${text.slice(0, 100)}"`,
+                category: 'callback_requested',
+                priority: 'critical',
+                sendWhatsAppToAdmin: true,
+            }).catch(() => { });
             (0, emailService_1.sendSupportAlert)({
                 subject: `🚨 Callback/Contact Requested: ${currentLead.fullName || 'Lead'}`,
                 badge: '📞 Contact / Callback',
@@ -1222,12 +1228,53 @@ INSTRUCTION FOR AI: The FIRST message to the customer MUST ALWAYS BE IN 100% POL
                 ? `Thank you! Maine ${sharedContact.name ? `${sharedContact.name} ka ` : ''}contact number (${sharedContact.phone}) note kar liya hai. Hamari Advisory Team jald hi coordinate karegi. Aap directly *${salesPhoneFallback}* par bhi call kar sakte hain! 🏡`
                 : `Thank you! I have noted ${sharedContact.name ? `${sharedContact.name}'s ` : 'the '}contact number (${sharedContact.phone}) for our Advisory Team at *${agencyName}*. You can also reach us directly at *${salesPhoneFallback}* anytime! 🏡`)
         : (0, projectKnowledgeService_1.buildIntelligentRealEstateResponse)(projectDoc, text, lang, activeProjects, agencyName);
-    const messages = await buildMessages(lead._id, targetProjectId, text, fullContextNote, lang);
-    const rawReply = await (0, llmService_1.askLLMSafe)(messages, smartFallback);
-    let reply = cleanWhatsAppReply(rawReply);
-    // Cap maximum reply length
-    if (reply.length > AI_MAX_REPLY_CHARS) {
-        reply = reply.slice(0, AI_MAX_REPLY_CHARS - 3).trim() + '...';
+    const tenantIdStr = tenantId ? String(tenantId) : null;
+    const projectIdStr = targetProjectId ? String(targetProjectId) : null;
+    const cacheEligible = (0, aiCacheService_1.isCacheableAiQuery)(text, { isFirstTurn, detectedIntent });
+    let reply = '';
+    let usedCache = false;
+    let toolsExecuted = [];
+    if (cacheEligible) {
+        const cachedReply = await (0, aiCacheService_1.getCachedAiReply)(tenantIdStr, projectIdStr, lang, text);
+        if (cachedReply) {
+            reply = cachedReply;
+            usedCache = true;
+            console.log(`[AI Cache] ⚡ Cache HIT (0 tokens) for project=${projectIdStr || 'general'} lang=${lang}`);
+        }
+    }
+    if (!usedCache) {
+        const messages = await buildMessages(lead._id, targetProjectId, text, fullContextNote, lang);
+        const toolResult = await (0, llmService_1.askLLMWithTools)(messages, aiToolsService_1.AI_CRM_TOOLS, (name, args) => (0, aiToolsService_1.executeAICrmTool)(name, args, {
+            lead: currentLead,
+            tenantId: tenantIdStr,
+            projectDoc,
+            agencyName,
+        }), smartFallback);
+        reply = cleanWhatsAppReply(toolResult.reply);
+        toolsExecuted = toolResult.toolsExecuted;
+        // Cap maximum reply length
+        if (reply.length > AI_MAX_REPLY_CHARS) {
+            reply = reply.slice(0, AI_MAX_REPLY_CHARS - 3).trim() + '...';
+        }
+        if (cacheEligible && toolsExecuted.length === 0 && reply) {
+            (0, aiCacheService_1.setCachedAiReply)(tenantIdStr, projectIdStr, lang, text, reply).catch(() => { });
+        }
+    }
+    // Real-time alert when a buyer shows strong buying / hot intent (with Redis WA cooldown)
+    const isHighInterestMessage = /(visit|site\s*visit|book|booking|token|down\s*payment|floor\s*plan|negotiate|discount|final\s*price|loan|emi|buy|purchase|khareed|lena\s*hai|interested)/i.test(text) ||
+        Boolean(profiled?.budget || profiled?.timeline);
+    if (isHighInterestMessage && !toolsExecuted.includes('book_or_reschedule_site_visit') && !toolsExecuted.includes('schedule_followup_or_call')) {
+        (0, notificationDispatcher_1.dispatchRealtimeAlert)({
+            tenantId: tenantIdStr,
+            leadId: String(lead._id),
+            leadName: currentLead.fullName || 'Prospective Buyer',
+            phone: currentLead.phone || phone || null,
+            title: '🔥 High-Interest Lead Active on WhatsApp',
+            body: `${currentLead.fullName || 'Buyer'} (${projectDoc?.name || agencyName}): "${text.slice(0, 120)}"`,
+            category: 'hot_lead',
+            priority: 'high',
+            sendWhatsAppToAdmin: true,
+        }).catch(() => { });
     }
     // ── 7. PERSIST CONVERSATION & STATE (TENANT ISOLATED) ──
     await conversationMessage_model_1.default.create([

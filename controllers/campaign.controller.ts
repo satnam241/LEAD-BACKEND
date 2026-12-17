@@ -5,11 +5,20 @@ import Template from '../models/template.model';
 // ⚠️ Adjust this import to match your actual Lead model file/export.
 import LeadModel from '../models/lead.model';
 import { audienceMap } from '../config/audienceMap';
-import { sendText, sendMedia, getConnectionStatus } from '../services/baileysService';
+import { getConnectionStatus } from '../services/baileysService';
+import { resolveEligibleLeads } from '../services/campaignService';
+import { enqueueCampaignBroadcast } from '../queues/campaign.queue';
+import { cacheGetJson, cacheSetJson, cacheDel } from '../config/redis';
 import type { CampaignFilters, LeadLike } from '../types/whatsapp.types';
 import { getTenantFilter } from '../middleware/adminAuth';
 
 const Lead = LeadModel as unknown as Model<LeadLike>;
+const AUDIENCE_CACHE_TTL_SEC = 45;
+
+export async function invalidateAudienceCache(tenantId?: string): Promise<void> {
+  const key = `cache:campaign:audiences:${tenantId || 'master'}`;
+  await cacheDel(key);
+}
 
 export async function listCampaigns(req: Request, res: Response): Promise<void> {
   try {
@@ -50,6 +59,14 @@ export async function getStats(req: Request, res: Response): Promise<void> {
 
 export async function getAudienceCounts(_req: Request, res: Response): Promise<void> {
   try {
+    const tenantId = (_req as any).tenantId as string | undefined;
+    const cacheKey = `cache:campaign:audiences:${tenantId || 'master'}`;
+    const cached = await cacheGetJson<Record<string, number>>(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
     const now = new Date();
     const tenantFilter = getTenantFilter(_req as any);
     const entries = await Promise.all(
@@ -73,7 +90,9 @@ export async function getAudienceCounts(_req: Request, res: Response): Promise<v
         return [label, count] as const;
       })
     );
-    res.json(Object.fromEntries(entries));
+    const result = Object.fromEntries(entries);
+    await cacheSetJson(cacheKey, result, AUDIENCE_CACHE_TTL_SEC);
+    res.json(result);
   } catch (err) {
     res.status(500).json({ message: 'Failed to compute audience counts', error: (err as Error).message });
   }
@@ -101,81 +120,6 @@ export async function getCampaignById(req: Request, res: Response): Promise<void
   } catch (err) {
     res.status(500).json({ message: 'Failed to fetch campaign', error: (err as Error).message });
   }
-}
-
-async function resolveEligibleLeads(audience: string, filters: CampaignFilters, tenantFilter: any = {}): Promise<LeadLike[]> {
-  const query: FilterQuery<LeadLike> = { isDeleted: { $ne: true }, ...tenantFilter };
-  const now = new Date();
-
-  if (audience === 'Follow-up Leads') {
-    (query as Record<string, unknown>)['followUp.active'] = true;
-  } else if (audience === 'Due Follow-up Leads') {
-    (query as Record<string, unknown>)['followUp.active'] = true;
-    (query as Record<string, unknown>)['followUp.date'] = { $lte: now };
-  } else if (audience === 'Hot Leads') {
-    (query as Record<string, unknown>).interestLevel = 'hot';
-  } else if (audience === 'Warm Leads') {
-    (query as Record<string, unknown>).interestLevel = 'warm';
-  } else if (audience === 'Cold Leads') {
-    (query as Record<string, unknown>).interestLevel = 'cold';
-  } else {
-    const statusValue = audienceMap[audience];
-    if (statusValue !== null && statusValue !== undefined) query.status = statusValue;
-  }
-
-  if (filters.source && filters.source !== 'All sources') query.source = filters.source;
-  if (filters.assignedTo && filters.assignedTo !== 'All assignees') query.assignedTo = filters.assignedTo;
-  if (filters.dateFrom || filters.dateTo) {
-    const createdAt: Record<string, Date> = {};
-    if (filters.dateFrom) createdAt.$gte = new Date(filters.dateFrom);
-    if (filters.dateTo) createdAt.$lte = new Date(filters.dateTo);
-    (query as Record<string, unknown>).createdAt = createdAt;
-  }
-
-  return Lead.find(query).lean();
-}
-
-function fillTemplate(bodyText: string, variables: string[], lead: LeadLike): string {
-  const source: Record<string, string> = {
-    name: lead.fullName || lead.name || '',
-    property: lead.property || lead.propertyInterest || (lead.extraFields?.property as string) || '',
-  };
-  let result = bodyText;
-  variables.forEach((v, i) => {
-    result = result.split(`{{${i + 1}}}`).join(source[v] ?? '');
-  });
-  return result;
-}
-
-function buildFullMessage(
-  template: {
-    header?: string | null;
-    bodyText: string;
-    footer?: string | null;
-    variables: string[];
-    options?: string[];
-  },
-  lead: LeadLike
-): string {
-  const body = fillTemplate(template.bodyText, template.variables || [], lead);
-  const parts: string[] = [];
-  if (template.header?.trim()) {
-    parts.push(`*${template.header.trim()}*`);
-  }
-  parts.push(body);
-
-  if (template.options && template.options.length > 0) {
-    const validOpts = template.options.filter(Boolean);
-    if (validOpts.length > 0) {
-      const optLines = validOpts.map((opt, i) => `${i + 1}️⃣  ${opt}`).join('\n');
-      parts.push(`*Choose an option:*\n${optLines}\n\n_Reply with the number (e.g. 1, 2) or option text_`);
-    }
-  }
-
-  if (template.footer?.trim()) {
-    parts.push(`_${template.footer.trim()}_`);
-  }
-  return parts.join('\n\n');
 }
 
 interface CreateCampaignBody {
@@ -215,10 +159,10 @@ export async function createCampaign(
       audience,
       template,
       recipients: eligibleLeads.length,
-      status: action === 'send' ? 'Running' : 'Draft',
+      status: action === 'send' ? (eligibleLeads.length === 0 ? 'Completed' : 'Running') : 'Draft',
     });
 
-    if (action === 'draft') {
+    if (action === 'draft' || eligibleLeads.length === 0) {
       res.status(201).json(campaign);
       return;
     }
@@ -231,54 +175,17 @@ export async function createCampaign(
       return;
     }
 
-    const results = [];
-    for (const lead of eligibleLeads) {
-      const message = buildFullMessage(templateData as any, lead);
-      let outcome;
-      if (templateData.imageUrl?.trim()) {
-        outcome = await sendMedia(lead.phone, templateData.imageUrl.trim(), message, tenantId);
-      } else {
-        outcome = await sendText(lead.phone, message, tenantId);
-      }
-      const recipientRecord = {
-        leadId: lead._id,
-        name: lead.fullName || lead.name || '',
-        phone: lead.phone,
-        status: (outcome.success ? 'sent' : 'failed') as any,
-        waMessageId: outcome.waMessageId,
-        error: outcome.error,
-      };
-      results.push(recipientRecord);
+    const dispatchMode = await enqueueCampaignBroadcast({
+      campaignId: String(campaign._id),
+      tenantId: tenantId || null,
+      templateName: template,
+      leadIds: eligibleLeads.map((l) => String(l._id)),
+    });
 
-      // Save each recipient to the campaign immediately so read/delivery receipts find waMessageId instantly
-      await Campaign.findByIdAndUpdate(campaign._id, {
-        $push: { recipientStatuses: recipientRecord },
-        $inc: { sent: outcome.success ? 1 : 0, failed: outcome.success ? 0 : 1 },
-      });
-
-      // Only set initial interest to 'cold' if lead does not already have an interest status
-      if (outcome.success && lead._id) {
-        const existing = await LeadModel.findById(lead._id).select('interestLevel').lean();
-        if (!existing?.interestLevel) {
-          await LeadModel.findByIdAndUpdate(lead._id, { interestLevel: 'cold' }).catch(() => {});
-        }
-      }
-
-      // Anti-Ban Shield: Randomized delay between 2500ms and 4500ms prevents WhatsApp bulk-bot detection
-      const jitterDelay = 2500 + Math.floor(Math.random() * 2000);
-      await new Promise(r => setTimeout(r, jitterDelay));
-    }
-
-    const sentCount = results.filter(r => r.status === 'sent').length;
-    const failedCount = results.filter(r => r.status === 'failed').length;
-
-    campaign.recipientStatuses = results as any;
-    campaign.sent = sentCount;
-    campaign.failed = failedCount;
-    campaign.status = eligibleLeads.length && failedCount === eligibleLeads.length ? 'Failed' : 'Completed';
-    await campaign.save();
-
-    res.status(201).json(campaign);
+    res.status(201).json({
+      ...campaign.toObject(),
+      queued: dispatchMode === 'queued',
+    });
   } catch (err) {
     res.status(500).json({ message: 'Failed to create campaign', error: (err as Error).message });
   }

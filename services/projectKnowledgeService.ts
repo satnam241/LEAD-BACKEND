@@ -1,10 +1,16 @@
 import mongoose from 'mongoose';
 import Project, { IProject, IProjectFAQ } from '../models/project.model';
+import { getCachedProjectFacts, setCachedProjectFacts } from './aiCacheService';
 
 export async function getProjectFacts(
   projectId: string | mongoose.Types.ObjectId,
   userMessage?: string
 ): Promise<string> {
+  const pid = String(projectId);
+  const querySig = (userMessage || '').toLowerCase().trim().slice(0, 80);
+  const cached = await getCachedProjectFacts(pid, querySig);
+  if (cached) return cached;
+
   const project = await Project.findById(projectId).lean();
   if (!project) {
     return '';
@@ -81,11 +87,9 @@ export async function getProjectFacts(
   const rawFacts = lines.join('\n');
 
   // Cap at ~3500 characters
-  if (rawFacts.length > 3500) {
-    return rawFacts.slice(0, 3490) + '...';
-  }
-
-  return rawFacts;
+  const finalFacts = rawFacts.length > 3500 ? rawFacts.slice(0, 3490) + '...' : rawFacts;
+  await setCachedProjectFacts(pid, querySig, finalFacts);
+  return finalFacts;
 }
 
 /**

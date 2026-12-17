@@ -521,19 +521,13 @@
 // export default router;
 
 import express, { Request, Response } from "express";
-import Lead from "../models/lead.model";
-import FbForm from "../models/fbForm.model";
-import { normalizePhone } from "../services/phone";
-import fetchWithRetry from "../services/fetchWithRetry";
-import { sendMessageToLead } from "../services/messageService";
 import dotenv from "dotenv";
+import { enqueueFbLeadWebhook } from "../queues/webhook.queue";
 
 const router = express.Router();
 dotenv.config();
 
 // 🔹 ENV
-const FB_VERSION = process.env.FB_GRAPH_VERSION || "v23.0";
-const PAGE_TOKEN = process.env.FB_PAGE_ACCESS_TOKEN;
 const VERIFY_TOKEN = process.env.FB_VERIFY_TOKEN;
 
 // 🔹 VERIFY WEBHOOK
@@ -569,6 +563,7 @@ router.get("/facebook", (req: Request, res: Response) => {
     .status(403)
     .send("❌ Verification failed");
 });
+
 // 🔥 POST WEBHOOK
 router.post("/facebook", async (req: Request, res: Response) => {
   try {
@@ -581,277 +576,12 @@ router.post("/facebook", async (req: Request, res: Response) => {
         if (change?.field !== "leadgen") continue;
 
         const { leadgen_id, form_id } = change.value || {};
-
         if (!leadgen_id) continue;
 
-        console.log("📥 New FB Lead:", leadgen_id);
-
-        // ❌ Duplicate check
-        const already = await Lead.findOne({
-          "rawData.id": leadgen_id,
+        await enqueueFbLeadWebhook({
+          leadgenId: String(leadgen_id),
+          formId: form_id ? String(form_id) : undefined,
         });
-
-        if (already) {
-          console.log("↩️ Duplicate skipped");
-          continue;
-        }
-
-        // ==========================================
-        // 🔥 FETCH FORM NAME
-        // ==========================================
-let formName = "";
-
-if (form_id) {
-    try {
-        const formUrl = `https://graph.facebook.com/${FB_VERSION}/${form_id}?fields=name&access_token=${PAGE_TOKEN}`;
-
-        const formData:any = await fetchWithRetry(
-            formUrl,
-            3,
-            800
-        );
-
-        let originalName =
-            formData?.name || "";
-
-        // remove Facebook generated junk
-        originalName = originalName
-            .replace(/'s form created.*/i, "")
-            .replace(/form created.*/i, "")
-            .replace(/Messenger\s*-\s*\d+/i, "Messenger")
-            .trim();
-
-        // first 3 words only
-        formName = originalName
-            .split(/\s+/)
-            .slice(0,3)
-            .join(" ");
-
-    } catch(err:any) {
-        console.error(
-            "❌ Form fetch failed:",
-            err.message
-        );
-    }
-}
-
-        // ==========================================
-        // 🔥 FETCH LEAD DATA
-        // ==========================================
-
-        const url = `https://graph.facebook.com/${FB_VERSION}/${leadgen_id}?access_token=${PAGE_TOKEN}`;
-
-        let leadData: any;
-
-        try {
-          leadData = await fetchWithRetry(
-            url,
-            3,
-            800
-          );
-        } catch (err: any) {
-          console.error(
-            "❌ FB fetch failed:",
-            err.message
-          );
-          continue;
-        }
-
-        if (!leadData?.field_data) continue;
-
-        // ==========================================
-        // 🔥 CONVERT FIELDS
-        // ==========================================
-
-        const fields: Record<string, any> = {};
-
-        for (const f of leadData.field_data) {
-          const key = (f.name || "")
-            .trim()
-            .replace(/[^\w]/g, "_")
-            .toLowerCase();
-
-          fields[key] = f.values?.[0] ?? "";
-        }
-
-        // ==========================================
-        // 🔥 MESSAGE EXTRACTION
-        // ==========================================
-
-        const messageKeys = [
-          "message",
-          "description",
-          "query",
-          "requirement",
-          "comment",
-          "details",
-        ];
-
-        let message: string | null = null;
-
-        for (const key of Object.keys(fields)) {
-          const k = key.toLowerCase();
-
-          if (
-            messageKeys.some((m) =>
-              k.includes(m)
-            )
-          ) {
-            message = fields[key];
-            break;
-          }
-        }
-
-        // fallback
-        if (!message) {
-          const possible = Object.values(
-            fields
-          ).find(
-            (v) =>
-              typeof v === "string" &&
-              v.length > 10
-          );
-
-          message =
-            possible || "No message provided";
-        }
-
-        // ==========================================
-        // 🔥 CONTACT INFO
-        // ==========================================
-
-        const email = fields.email || null;
-
-        const rawPhone =
-          fields.phone_number ||
-          fields.phone ||
-          null;
-
-        const phone = rawPhone
-          ? normalizePhone(rawPhone)
-          : null;
-
-        // ==========================================
-        // 📋 FB FORM CHECK & AUTO-REGISTER / TENANT & PROJECT LOOKUP
-        // ==========================================
-        let matchedProjectId = null;
-        let matchedTenantId = null;
-        if (form_id) {
-          try {
-            let fbForm = await FbForm.findOne({ formId: form_id });
-            if (fbForm) {
-              if (fbForm.projectId) matchedProjectId = fbForm.projectId;
-              if (fbForm.tenantId) matchedTenantId = fbForm.tenantId;
-            } else {
-              const Tenant = (await import("../models/tenant.model")).default;
-              const matchingTenant = await Tenant.findOne({ "facebookConfig.formIds": form_id });
-              if (matchingTenant) {
-                matchedTenantId = matchingTenant._id;
-              }
-              fbForm = await FbForm.create({
-                formId: form_id,
-                tenantId: matchedTenantId,
-                name: formName || 'Untitled Form',
-                locale: 'en_US',
-                status: 'ACTIVE',
-                projectId: null,
-                suggestedProject: null,
-                lastSyncedAt: new Date(),
-              });
-              console.log(`📋 Auto-registered new FB Form for mapping: ${form_id} (${formName || 'Untitled'})`);
-            }
-          } catch (formErr: any) {
-            console.error('⚠️ Error checking/upserting FbForm in webhook:', formErr?.message || formErr);
-          }
-        }
-
-        if (!matchedTenantId) {
-          try {
-            const Tenant = (await import("../models/tenant.model")).default;
-            const masterTenant = await Tenant.findOne({ isMaster: true });
-            if (masterTenant) matchedTenantId = masterTenant._id;
-          } catch {}
-        }
-
-        // ── Real-Time Monthly Limit Guard ──
-        if (matchedTenantId) {
-          try {
-            const { canTenantAddLeads, checkAndSendLeadLimitNotification } = await import("../services/tenantLimitService");
-            const limitCheck = await canTenantAddLeads(matchedTenantId as any, 1);
-            if (!limitCheck.allowed) {
-              console.warn(`⚠️ [FB Webhook] Tenant ${matchedTenantId} reached monthly lead limit (${limitCheck.currentCount}/${limitCheck.maxLeads}). Ingestion paused.`);
-              checkAndSendLeadLimitNotification(matchedTenantId as any).catch(console.error);
-              res.status(200).send("EVENT_RECEIVED");
-              return;
-            }
-          } catch (limErr: any) {
-            console.error("⚠️ Error checking tenant limit in FB webhook:", limErr?.message || limErr);
-          }
-        }
-
-        // ==========================================
-        // 🆕 ALWAYS CREATE NEW LEAD (NO DUPLICATE CHECK)
-        // ==========================================
-        const newLead = await Lead.create({
-          fullName:
-            fields.full_name ||
-            fields.name ||
-            "Unknown",
-
-          email,
-
-          phone,
-
-          phoneVerified:
-            fields.phone_number_verified ===
-            "true",
-
-          message,
-
-          source: "facebook",
-
-          tenantId: matchedTenantId,
-
-          formId: form_id,
-
-          formName: formName,
-
-          projectId: matchedProjectId,
-
-          extraFields: fields,
-
-          rawData: leadData,
-
-          status: "new",
-
-          receivedAt: new Date(),
-        });
-
-        console.log(
-          "🆕 New lead saved:",
-          newLead._id
-        );
-
-        if (matchedTenantId) {
-          (async () => {
-            try {
-              const { checkAndSendLeadLimitNotification } = await import("../services/tenantLimitService");
-              await checkAndSendLeadLimitNotification(matchedTenantId as any);
-            } catch {}
-          })();
-        }
-
-        // Auto message to new Facebook lead (non-blocking)
-        (async () => {
-          try {
-            await sendMessageToLead({
-              leadId: (newLead._id as any).toString(),
-            });
-            console.log("📩 Auto message sent to new FB lead:", String(newLead._id));
-          } catch (err: any) {
-            console.error("⚠️ Auto message failed for FB lead:", err?.message || err);
-          }
-        })();
       }
     }
   } catch (err: any) {

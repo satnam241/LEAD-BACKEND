@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.deletePlan = exports.togglePlanStatus = exports.updatePlan = exports.createPlan = exports.getAllPlansAdmin = exports.getPlanDetails = exports.getPublicPlans = void 0;
 const plan_model_1 = __importDefault(require("../models/plan.model"));
 const tenant_model_1 = __importDefault(require("../models/tenant.model"));
+const tenantLimitService_1 = require("../services/tenantLimitService");
 // ── Public: Get Plans for Landing Page ───────────────────────────────────────
 const getPublicPlans = async (_req, res) => {
     try {
@@ -145,6 +146,7 @@ const updatePlan = async (req, res) => {
         if (!plan) {
             return res.status(404).json({ success: false, error: "Plan not found" });
         }
+        await (0, tenantLimitService_1.invalidateAllTenantLimitCaches)();
         return res.status(200).json({
             success: true,
             message: "Plan updated successfully",

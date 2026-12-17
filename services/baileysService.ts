@@ -11,6 +11,8 @@ import QRCode from 'qrcode';
 import path from 'path';
 import fs from 'fs';
 import axios from 'axios';
+import { getRedisClient, isRedisReady } from '../config/redis';
+import { emitToTenant } from './realtimeService';
 
 // Multi-Tenant Session Record
 export interface TenantSession {
@@ -63,6 +65,22 @@ export function isSpamFlood(jid: string): boolean {
   }
   record.count++;
   return record.count > 6; // drop flood if >6 messages within 10 seconds
+}
+
+export async function isSpamFloodAsync(jid: string, tenantId = 'master'): Promise<boolean> {
+  if (!jid) return true;
+  const client = getRedisClient();
+  if (client && isRedisReady()) {
+    try {
+      const key = `spam:wa:${tenantId}:${jid}`;
+      const count = await client.incr(key);
+      if (count === 1) {
+        await client.expire(key, 10);
+      }
+      return count > 6;
+    } catch {}
+  }
+  return isSpamFlood(jid);
 }
 
 export function resolveTenantId(tenantIdInput?: string | null): string {
@@ -314,6 +332,10 @@ export async function startWhatsApp(tenantIdInput?: string): Promise<void> {
         session!.latestQrDataUrl = await QRCode.toDataURL(qr);
         session!.connectionStatus = 'connecting';
         console.log(`[Baileys][${tenantId}] 📱 New QR code generated. Please scan with WhatsApp.`);
+        emitToTenant(tenantId, 'wa:status', {
+          status: 'connecting',
+          qr: session!.latestQrDataUrl,
+        });
       }
 
       if (connection === 'open') {
@@ -325,6 +347,11 @@ export async function startWhatsApp(tenantIdInput?: string): Promise<void> {
           session!.phoneNumber = rawPhone;
         }
         console.log(`[Baileys][${tenantId}] ✅ WhatsApp connected and ready! Phone: ${rawPhone || 'N/A'}`);
+        emitToTenant(tenantId, 'wa:status', {
+          status: 'open',
+          qr: null,
+          phoneNumber: rawPhone || null,
+        });
 
         if (tenantId !== 'master') {
           try {
@@ -346,6 +373,10 @@ export async function startWhatsApp(tenantIdInput?: string): Promise<void> {
       if (connection === 'close') {
         session!.connectionStatus = 'close';
         session!.isConnecting = false;
+        emitToTenant(tenantId, 'wa:status', {
+          status: 'close',
+          qr: null,
+        });
         const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
         const loggedOut = statusCode === DisconnectReason.loggedOut;
         console.log(`[Baileys][${tenantId}] ⚠️ Connection closed. Status code: ${statusCode}, Logged out: ${loggedOut}`);
@@ -403,7 +434,7 @@ export async function startWhatsApp(tenantIdInput?: string): Promise<void> {
           if (!phoneJid) continue;
 
           // Security: Block message flooding (DoS attack prevention)
-          if (isSpamFlood(phoneJid)) {
+          if (await isSpamFloodAsync(phoneJid, tenantId)) {
             console.warn(`[Baileys Security][${tenantId}] 🛡️ Flood/Spam message dropped from ${phoneJid}`);
             continue;
           }

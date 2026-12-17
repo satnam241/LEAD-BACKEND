@@ -1,6 +1,8 @@
 import { google } from "googleapis";
 import { oauth2Client } from "../config/google";
 import Admin from "../models/admin.model";
+import Tenant from "../models/tenant.model";
+import mongoose from "mongoose";
 
 const getCalendarClient = async (refreshToken: string) => {
   oauth2Client.setCredentials({
@@ -198,3 +200,97 @@ export const deleteCalendarEvent = async (
     throw err;
   }
 };
+
+export async function resolveCalendarRefreshToken(
+  tenantId?: string | mongoose.Types.ObjectId | null
+): Promise<string | null> {
+  try {
+    if (tenantId && mongoose.Types.ObjectId.isValid(String(tenantId))) {
+      const tenant = await Tenant.findById(tenantId).lean();
+      if (tenant?.googleConfig?.isConnected && tenant.googleConfig?.refreshToken) {
+        return tenant.googleConfig.refreshToken;
+      }
+      const tenantAdmin = await Admin.findOne({
+        tenantId,
+        "googleCalendar.isConnected": true,
+        "googleCalendar.refreshToken": { $exists: true, $ne: "" },
+      }).lean();
+      if (tenantAdmin?.googleCalendar?.refreshToken) {
+        return tenantAdmin.googleCalendar.refreshToken;
+      }
+    }
+
+    const admin = await Admin.findOne({
+      "googleCalendar.isConnected": true,
+      "googleCalendar.refreshToken": { $exists: true, $ne: "" },
+    }).lean();
+    return admin?.googleCalendar?.refreshToken || null;
+  } catch {
+    return null;
+  }
+}
+
+export interface BusySlotRange {
+  start: Date;
+  end: Date;
+  summary?: string;
+}
+
+export async function getCalendarBusySlots(
+  refreshToken: string,
+  timeMin: Date,
+  timeMax: Date
+): Promise<BusySlotRange[]> {
+  try {
+    const calendar = await getCalendarClient(refreshToken);
+    const res = await calendar.events.list({
+      calendarId: "primary",
+      timeMin: timeMin.toISOString(),
+      timeMax: timeMax.toISOString(),
+      singleEvents: true,
+      orderBy: "startTime",
+      maxResults: 50,
+    });
+
+    const items = res.data.items || [];
+    const busy: BusySlotRange[] = [];
+
+    for (const ev of items) {
+      if (ev.status === "cancelled" || ev.transparency === "transparent") continue;
+      const startRaw = ev.start?.dateTime || ev.start?.date;
+      const endRaw = ev.end?.dateTime || ev.end?.date;
+      if (!startRaw || !endRaw) continue;
+      busy.push({
+        start: new Date(startRaw),
+        end: new Date(endRaw),
+        summary: ev.summary || undefined,
+      });
+    }
+
+    return busy;
+  } catch (err: any) {
+    console.warn("Google Calendar availability check warning:", err?.message || err);
+    if (isInvalidGrantError(err)) {
+      await handleInvalidGrant(refreshToken);
+    }
+    return [];
+  }
+}
+
+export async function checkCalendarAvailability(
+  refreshToken: string,
+  slotStart: Date,
+  durationMins: number = 30
+): Promise<{ available: boolean; conflictSummary?: string }> {
+  const slotEnd = new Date(slotStart.getTime() + durationMins * 60000);
+  const windowMin = new Date(slotStart.getTime() - 60 * 60000);
+  const windowMax = new Date(slotEnd.getTime() + 60 * 60000);
+
+  const busy = await getCalendarBusySlots(refreshToken, windowMin, windowMax);
+  for (const b of busy) {
+    if (b.start < slotEnd && b.end > slotStart) {
+      return { available: false, conflictSummary: b.summary };
+    }
+  }
+  return { available: true };
+}

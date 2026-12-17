@@ -5,6 +5,22 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.auditSecurityConfig = exports.getCorsOriginDelegate = exports.noSqlSanitizer = exports.baileysLimiter = exports.publicApiLimiter = exports.authLimiter = void 0;
 const express_rate_limit_1 = __importDefault(require("express-rate-limit"));
+const rate_limit_redis_1 = require("rate-limit-redis");
+const redis_1 = require("../config/redis");
+function createLimiterStore(prefix) {
+    if (!(0, redis_1.isRedisConfigured)())
+        return undefined;
+    return new rate_limit_redis_1.RedisStore({
+        prefix,
+        sendCommand: (...args) => {
+            const client = (0, redis_1.getRedisClient)();
+            if (!client || !(0, redis_1.isRedisReady)()) {
+                return Promise.reject(new Error("Redis client not ready"));
+            }
+            return client.call(args[0], ...args.slice(1));
+        },
+    });
+}
 // ── 1. RATE LIMITERS ──────────────────────────────────────────────────────────
 /**
  * Strict limiter for sensitive authentication & onboarding routes.
@@ -15,6 +31,8 @@ exports.authLimiter = (0, express_rate_limit_1.default)({
     max: 30, // Max 30 attempts per IP per window
     standardHeaders: true,
     legacyHeaders: false,
+    passOnStoreError: true,
+    store: createLimiterStore("rl:auth:"),
     message: {
         success: false,
         error: "Too many authentication attempts from this IP address. Please try again in 15 minutes.",
@@ -28,6 +46,8 @@ exports.publicApiLimiter = (0, express_rate_limit_1.default)({
     max: 120, // 120 requests per minute
     standardHeaders: true,
     legacyHeaders: false,
+    passOnStoreError: true,
+    store: createLimiterStore("rl:public:"),
     message: {
         success: false,
         error: "Rate limit exceeded. Please slow down your requests.",
@@ -42,6 +62,8 @@ exports.baileysLimiter = (0, express_rate_limit_1.default)({
     max: 90,
     standardHeaders: true,
     legacyHeaders: false,
+    passOnStoreError: true,
+    store: createLimiterStore("rl:baileys:"),
     message: {
         success: false,
         error: "Too many status checks. Please wait a moment.",

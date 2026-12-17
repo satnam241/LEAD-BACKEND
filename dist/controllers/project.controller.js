@@ -46,6 +46,7 @@ exports.deactivateProject = deactivateProject;
 const project_model_1 = __importDefault(require("../models/project.model"));
 const adminAuth_1 = require("../middleware/adminAuth");
 const upload_1 = require("../middleware/upload");
+const aiCacheService_1 = require("../services/aiCacheService");
 const cloudinaryService_1 = require("../services/cloudinaryService");
 function collectUploadedFiles(req) {
     if (Array.isArray(req.files)) {
@@ -302,6 +303,7 @@ async function uploadProjectMedia(req, res) {
             project.locationUrl = finalLocLink ? String(finalLocLink).trim() : '';
         }
         await project.save();
+        await (0, aiCacheService_1.invalidateProjectAiCache)(String(project._id), project.tenantId ? String(project.tenantId) : null);
         res.json({
             success: true,
             message: 'Project media uploaded to Cloudinary and saved successfully',
@@ -405,6 +407,9 @@ async function updateProject(req, res) {
             });
         }
         const project = await project_model_1.default.findOneAndUpdate({ _id: id, ...tenantFilter }, updateData, { new: true });
+        if (project) {
+            await (0, aiCacheService_1.invalidateProjectAiCache)(String(project._id), project.tenantId ? String(project.tenantId) : null);
+        }
         res.json({ success: true, project });
     }
     catch (err) {
@@ -423,6 +428,7 @@ async function deactivateProject(req, res) {
         }
         project.isActive = !project.isActive;
         await project.save();
+        await (0, aiCacheService_1.invalidateProjectAiCache)(String(project._id), project.tenantId ? String(project.tenantId) : null);
         res.json({ success: true, project, message: `Project ${project.isActive ? 'activated' : 'deactivated'}` });
     }
     catch (err) {

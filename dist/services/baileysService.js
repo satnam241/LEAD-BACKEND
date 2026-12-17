@@ -40,6 +40,7 @@ exports.onIncomingMessage = onIncomingMessage;
 exports.onMessageRead = onMessageRead;
 exports.onMessageStatus = onMessageStatus;
 exports.isSpamFlood = isSpamFlood;
+exports.isSpamFloodAsync = isSpamFloodAsync;
 exports.resolveTenantId = resolveTenantId;
 exports.getAuthFolderForTenant = getAuthFolderForTenant;
 exports.extractMessageText = extractMessageText;
@@ -62,6 +63,8 @@ const qrcode_1 = __importDefault(require("qrcode"));
 const path_1 = __importDefault(require("path"));
 const fs_1 = __importDefault(require("fs"));
 const axios_1 = __importDefault(require("axios"));
+const redis_1 = require("../config/redis");
+const realtimeService_1 = require("./realtimeService");
 // In-Memory Multi-Tenant Session Registry
 const sessions = new Map();
 let incomingMessageHandler = null;
@@ -89,6 +92,23 @@ function isSpamFlood(jid) {
     }
     record.count++;
     return record.count > 6; // drop flood if >6 messages within 10 seconds
+}
+async function isSpamFloodAsync(jid, tenantId = 'master') {
+    if (!jid)
+        return true;
+    const client = (0, redis_1.getRedisClient)();
+    if (client && (0, redis_1.isRedisReady)()) {
+        try {
+            const key = `spam:wa:${tenantId}:${jid}`;
+            const count = await client.incr(key);
+            if (count === 1) {
+                await client.expire(key, 10);
+            }
+            return count > 6;
+        }
+        catch { }
+    }
+    return isSpamFlood(jid);
 }
 function resolveTenantId(tenantIdInput) {
     if (!tenantIdInput || tenantIdInput.trim() === '' || tenantIdInput === 'null' || tenantIdInput === 'undefined' || tenantIdInput === 'master' || tenantIdInput === '6aeadd659d2ebdcd245948e2') {
@@ -334,6 +354,10 @@ async function startWhatsApp(tenantIdInput) {
                 session.latestQrDataUrl = await qrcode_1.default.toDataURL(qr);
                 session.connectionStatus = 'connecting';
                 console.log(`[Baileys][${tenantId}] 📱 New QR code generated. Please scan with WhatsApp.`);
+                (0, realtimeService_1.emitToTenant)(tenantId, 'wa:status', {
+                    status: 'connecting',
+                    qr: session.latestQrDataUrl,
+                });
             }
             if (connection === 'open') {
                 session.connectionStatus = 'open';
@@ -344,6 +368,11 @@ async function startWhatsApp(tenantIdInput) {
                     session.phoneNumber = rawPhone;
                 }
                 console.log(`[Baileys][${tenantId}] ✅ WhatsApp connected and ready! Phone: ${rawPhone || 'N/A'}`);
+                (0, realtimeService_1.emitToTenant)(tenantId, 'wa:status', {
+                    status: 'open',
+                    qr: null,
+                    phoneNumber: rawPhone || null,
+                });
                 if (tenantId !== 'master') {
                     try {
                         const Tenant = (await Promise.resolve().then(() => __importStar(require('../models/tenant.model')))).default;
@@ -364,6 +393,10 @@ async function startWhatsApp(tenantIdInput) {
             if (connection === 'close') {
                 session.connectionStatus = 'close';
                 session.isConnecting = false;
+                (0, realtimeService_1.emitToTenant)(tenantId, 'wa:status', {
+                    status: 'close',
+                    qr: null,
+                });
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 const loggedOut = statusCode === baileys_1.DisconnectReason.loggedOut;
                 console.log(`[Baileys][${tenantId}] ⚠️ Connection closed. Status code: ${statusCode}, Logged out: ${loggedOut}`);
@@ -420,7 +453,7 @@ async function startWhatsApp(tenantIdInput) {
                     if (!phoneJid)
                         continue;
                     // Security: Block message flooding (DoS attack prevention)
-                    if (isSpamFlood(phoneJid)) {
+                    if (await isSpamFloodAsync(phoneJid, tenantId)) {
                         console.warn(`[Baileys Security][${tenantId}] 🛡️ Flood/Spam message dropped from ${phoneJid}`);
                         continue;
                     }

@@ -1,0 +1,1 @@
+{"version":3,"file":"training.worker.js","sourceRoot":"","sources":["../../workers/training.worker.ts"],"names":[],"mappings":";;AAGA,kDAUC;AAbD,2DAA8E;AAC9E,yFAAsF;AAEtF,SAAgB,mBAAmB;IACjC,OAAO,IAAA,sCAAsB,EAC3B,2BAAW,CAAC,QAAQ,EACpB,KAAK,IAAI,EAAE;QACT,OAAO,IAAA,yDAA2B,GAAE,CAAC;IACvC,CAAC,EACD;QACE,WAAW,EAAE,CAAC;KACf,CACF,CAAC;AACJ,CAAC"}

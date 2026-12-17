@@ -193,6 +193,8 @@ export const extendTenantSubscription = async (req: AuthenticatedRequest, res: R
     }
 
     await tenant.save();
+    const { invalidateTenantLimitCache } = await import("../services/tenantLimitService");
+    await invalidateTenantLimitCache(tenant._id as any);
 
     // Also activate associated admin user if previously suspended
     if (status === "active") {
@@ -240,6 +242,8 @@ export const toggleTenantStatus = async (req: AuthenticatedRequest, res: Respons
       tenant.subscription.status = "active";
     }
     await tenant.save();
+    const { invalidateTenantLimitCache } = await import("../services/tenantLimitService");
+    await invalidateTenantLimitCache(tenant._id as any);
 
     await Admin.updateMany(
       { tenantId: tenant._id },

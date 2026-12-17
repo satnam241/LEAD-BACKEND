@@ -10,6 +10,10 @@ import {
 } from "../services/googleCalendar.service";
 import mongoose from "mongoose";
 import { getTenantFilter } from "../middleware/adminAuth";
+import {
+  scheduleExactFollowUpAlert,
+  cancelExactFollowUpAlert,
+} from "../queues/followup.queue";
 
 const computeNextDate = (recurrence: string, from?: Date): Date => {
   const base = from ? new Date(from) : new Date();
@@ -102,6 +106,7 @@ export const scheduleFollowUp = async (req: Request, res: Response) => {
     }
 
     const finalLead = await Lead.findById(id);
+    await scheduleExactFollowUpAlert(String(id), followDate);
 
     return res.json({
       success: true,
@@ -155,6 +160,8 @@ export const cancelFollowUp = async (req: Request, res: Response) => {
       },
       { new: true }
     );
+
+    await cancelExactFollowUpAlert(String(id));
 
     return res.json({ success: true, message: "Follow-up cancelled" });
   } catch (err) {
@@ -356,6 +363,8 @@ export const resolveFollowUp = async (req: Request, res: Response) => {
       });
     }
 
+    await cancelExactFollowUpAlert(String(leadId));
+
     return res.json({ success: true, message: "Follow-up resolved and logged" });
   } catch (err) {
     console.error("Resolve error:", err);
@@ -403,6 +412,8 @@ export const rescheduleFollowUp = async (req: Request, res: Response) => {
     } catch (err) {
       console.log("CALENDAR UPDATE ERROR", err);
     }
+
+    await scheduleExactFollowUpAlert(String(id), scheduledDate);
 
     return res.json({
       success: true,

@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import Plan from "../models/plan.model";
 import Tenant from "../models/tenant.model";
+import { invalidateAllTenantLimitCaches } from "../services/tenantLimitService";
 
 // ── Public: Get Plans for Landing Page ───────────────────────────────────────
 export const getPublicPlans = async (_req: Request, res: Response) => {
@@ -165,6 +166,8 @@ export const updatePlan = async (req: Request, res: Response) => {
     if (!plan) {
       return res.status(404).json({ success: false, error: "Plan not found" });
     }
+
+    await invalidateAllTenantLimitCaches();
 
     return res.status(200).json({
       success: true,

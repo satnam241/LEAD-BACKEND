@@ -138,6 +138,58 @@ async function checkAndNotify() {
 }
 
 // ── 🆕 Exact-time alert — admin ne jo exact time select kiya usi time (±5 min) pe ────
+export async function sendExactAlertForLead(lead: any, cachedRecipients?: string[]): Promise<boolean> {
+  const recipients = cachedRecipients ?? (await getRecipients());
+  if (recipients.length) {
+    const html = `
+      <div style="font-family:sans-serif;max-width:700px;margin:0 auto">
+        <div style="background:#1e3a5f;padding:16px 20px;border-radius:8px 8px 0 0">
+          <h2 style="margin:0;color:#fff;font-size:16px">⏰ Follow-up Due Now</h2>
+        </div>
+        <div style="background:#fff;padding:12px 16px;border:1px solid #e2e8f0">
+          <table style="border-collapse:collapse;width:100%;font-size:13px">
+            <tbody>${buildLeadRow(lead, "🔔 Due")}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    await Promise.all(
+      recipients.map((email) =>
+        sendEmail(email, `⏰ Follow-up due now: ${lead.fullName ?? "Lead"}`, html)
+      )
+    );
+  } else {
+    console.warn("Exact-time notifier: no email recipients configured.");
+  }
+
+  await Lead.findByIdAndUpdate(lead._id, {
+    $set: { "followUp.notifiedAt": new Date() },
+  });
+
+  // Real-time Browser Push + Socket.IO + Admin WhatsApp alert
+  try {
+    const { dispatchRealtimeAlert } = await import("./notificationDispatcher");
+    await dispatchRealtimeAlert({
+      tenantId: lead.tenantId ? String(lead.tenantId) : null,
+      leadId: String(lead._id),
+      leadName: lead.fullName ?? "Lead",
+      phone: lead.phone ?? null,
+      title: `⏰ Follow-up Due Now: ${lead.fullName ?? "Lead"}`,
+      body: lead.followUp?.message || "Scheduled CRM follow-up is due right now.",
+      category: "followup_due",
+      priority: "critical",
+      url: "/followups",
+      sendWhatsAppToAdmin: true,
+    });
+  } catch (rtErr: any) {
+    console.warn("Realtime follow-up alert warning:", rtErr?.message || rtErr);
+  }
+
+  console.log(`✅ Exact-time alert sent for lead ${lead._id}`);
+  return true;
+}
+
 async function checkExactTimeAlerts() {
   try {
     const now         = new Date();
@@ -148,41 +200,13 @@ async function checkExactTimeAlerts() {
       "followUp.active": true,
       "followUp.date": { $gte: windowStart, $lte: now },
       "followUp.notifiedAt": null,
-    }).select("fullName phone email followUp");
+    }).select("fullName phone email followUp tenantId");
 
     if (!dueNow.length) return;
 
     const recipients = await getRecipients();
-    if (!recipients.length) {
-      console.error("Exact-time notifier: no recipients configured.");
-      return;
-    }
-
     for (const lead of dueNow) {
-      const html = `
-        <div style="font-family:sans-serif;max-width:700px;margin:0 auto">
-          <div style="background:#1e3a5f;padding:16px 20px;border-radius:8px 8px 0 0">
-            <h2 style="margin:0;color:#fff;font-size:16px">⏰ Follow-up Due Now</h2>
-          </div>
-          <div style="background:#fff;padding:12px 16px;border:1px solid #e2e8f0">
-            <table style="border-collapse:collapse;width:100%;font-size:13px">
-              <tbody>${buildLeadRow(lead, "🔔 Due")}</tbody>
-            </table>
-          </div>
-        </div>
-      `;
-
-      await Promise.all(
-        recipients.map((email) =>
-          sendEmail(email, `⏰ Follow-up due now: ${lead.fullName ?? "Lead"}`, html)
-        )
-      );
-
-      await Lead.findByIdAndUpdate(lead._id, {
-        $set: { "followUp.notifiedAt": now },
-      });
-
-      console.log(`✅ Exact-time alert sent for lead ${lead._id}`);
+      await sendExactAlertForLead(lead, recipients);
     }
   } catch (err) {
     console.error("Exact-time notifier error:", err);
@@ -252,17 +276,27 @@ async function checkAndNudgeInactiveLeads() {
 }
 
 // ── Schedules ──────────────────────────────────────────────────────────────────
-export function startFollowupNotifier() {
-  // Daily 9AM digest — overdue + due-today summary
+export async function startFollowupNotifier() {
+  try {
+    const { isRedisReady } = await import("../config/redis");
+    if (isRedisReady()) {
+      const { registerFollowupSchedulers } = await import("../queues/followup.queue");
+      const registered = await registerFollowupSchedulers();
+      if (registered) {
+        console.log("Follow-up notifiers scheduled via BullMQ — daily 9:00 AM digest + exact-time delayed alerts + smart inactive nudges (11:30 AM & 5:30 PM)");
+        return;
+      }
+    }
+  } catch (err: any) {
+    console.warn("[FollowupNotifier] BullMQ scheduler setup failed, falling back to node-cron:", err?.message || err);
+  }
+
+  // Fallback to in-process node-cron when Redis is unavailable
   cron.schedule("0 9 * * *", checkAndNotify, { timezone: "Asia/Kolkata" });
-
-  // Har 5 minute — jis exact time pe follow-up schedule hua usi time alert bhejo
   cron.schedule("*/5 * * * *", checkExactTimeAlerts, { timezone: "Asia/Kolkata" });
-
-  // 🆕 Smart Inactive Follow-ups — Daily at 11:30 AM & 5:30 PM IST (respectful business hours)
   cron.schedule("30 11,17 * * *", checkAndNudgeInactiveLeads, { timezone: "Asia/Kolkata" });
 
-  console.log("Follow-up notifiers scheduled — daily 9:00 AM digest + every 5min exact-time alert + smart inactive nudges (11:30 AM & 5:30 PM)");
+  console.log("Follow-up notifiers scheduled via node-cron — daily 9:00 AM digest + every 5min exact-time alert + smart inactive nudges (11:30 AM & 5:30 PM)");
 }
 
 export { checkAndNotify, checkExactTimeAlerts, checkAndNudgeInactiveLeads };

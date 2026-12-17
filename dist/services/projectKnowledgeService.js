@@ -15,7 +15,13 @@ exports.formatMultiProjectList = formatMultiProjectList;
 exports.matchProjectFromSelection = matchProjectFromSelection;
 exports.buildIntelligentRealEstateResponse = buildIntelligentRealEstateResponse;
 const project_model_1 = __importDefault(require("../models/project.model"));
+const aiCacheService_1 = require("./aiCacheService");
 async function getProjectFacts(projectId, userMessage) {
+    const pid = String(projectId);
+    const querySig = (userMessage || '').toLowerCase().trim().slice(0, 80);
+    const cached = await (0, aiCacheService_1.getCachedProjectFacts)(pid, querySig);
+    if (cached)
+        return cached;
     const project = await project_model_1.default.findById(projectId).lean();
     if (!project) {
         return '';
@@ -93,10 +99,9 @@ async function getProjectFacts(projectId, userMessage) {
     }
     const rawFacts = lines.join('\n');
     // Cap at ~3500 characters
-    if (rawFacts.length > 3500) {
-        return rawFacts.slice(0, 3490) + '...';
-    }
-    return rawFacts;
+    const finalFacts = rawFacts.length > 3500 ? rawFacts.slice(0, 3490) + '...' : rawFacts;
+    await (0, aiCacheService_1.setCachedProjectFacts)(pid, querySig, finalFacts);
+    return finalFacts;
 }
 /**
  * Parses price text (e.g. "50 Lakhs", "1.2 Cr", "75L") into numeric Lakhs

@@ -11,6 +11,7 @@ const tenant_model_1 = __importDefault(require("../models/tenant.model"));
 const googleCalendar_service_1 = require("../services/googleCalendar.service");
 const mongoose_1 = __importDefault(require("mongoose"));
 const adminAuth_1 = require("../middleware/adminAuth");
+const followup_queue_1 = require("../queues/followup.queue");
 const computeNextDate = (recurrence, from) => {
     const base = from ? new Date(from) : new Date();
     switch (recurrence) {
@@ -92,6 +93,7 @@ const scheduleFollowUp = async (req, res) => {
             console.error("Google Calendar sync error (non-fatal):", calErr);
         }
         const finalLead = await lead_model_1.default.findById(id);
+        await (0, followup_queue_1.scheduleExactFollowUpAlert)(String(id), followDate);
         return res.json({
             success: true,
             message: "Follow-up scheduled successfully",
@@ -139,6 +141,7 @@ const cancelFollowUp = async (req, res) => {
                 "followUp.notifiedAt": null,
             },
         }, { new: true });
+        await (0, followup_queue_1.cancelExactFollowUpAlert)(String(id));
         return res.json({ success: true, message: "Follow-up cancelled" });
     }
     catch (err) {
@@ -318,6 +321,7 @@ const resolveFollowUp = async (req, res) => {
                 sentAt: new Date(),
             });
         }
+        await (0, followup_queue_1.cancelExactFollowUpAlert)(String(leadId));
         return res.json({ success: true, message: "Follow-up resolved and logged" });
     }
     catch (err) {
@@ -358,6 +362,7 @@ const rescheduleFollowUp = async (req, res) => {
         catch (err) {
             console.log("CALENDAR UPDATE ERROR", err);
         }
+        await (0, followup_queue_1.scheduleExactFollowUpAlert)(String(id), scheduledDate);
         return res.json({
             success: true,
             message: `Rescheduled to ${scheduledDate.toLocaleString("en-IN")}`,

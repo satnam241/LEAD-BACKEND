@@ -3,6 +3,8 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.invalidateTenantLimitCache = invalidateTenantLimitCache;
+exports.invalidateAllTenantLimitCaches = invalidateAllTenantLimitCaches;
 exports.getBillingCycleRange = getBillingCycleRange;
 exports.getTenantEffectiveLimits = getTenantEffectiveLimits;
 exports.getTenantLeadUsage = getTenantLeadUsage;
@@ -14,6 +16,14 @@ const plan_model_1 = __importDefault(require("../models/plan.model"));
 const lead_model_1 = __importDefault(require("../models/lead.model"));
 const project_model_1 = __importDefault(require("../models/project.model"));
 const emailService_1 = require("./emailService");
+const redis_1 = require("../config/redis");
+const TENANT_LIMITS_TTL_SEC = 300; // 5 minutes
+async function invalidateTenantLimitCache(tenantId) {
+    await (0, redis_1.cacheDel)(`cache:tenant:limits:${String(tenantId)}`);
+}
+async function invalidateAllTenantLimitCaches() {
+    await (0, redis_1.cacheDelPattern)("cache:tenant:limits:*");
+}
 /**
  * Calculates the exact start and end date for the tenant's current monthly billing cycle.
  * Accurately tracks 1-month intervals from the subscription start date.
@@ -48,7 +58,21 @@ function getBillingCycleRange(startDate) {
  * this function automatically pulls the latest limits directly from the Plan.
  */
 async function getTenantEffectiveLimits(tenantId) {
-    const tenant = await tenant_model_1.default.findById(tenantId);
+    const cacheKey = `cache:tenant:limits:${String(tenantId)}`;
+    const cached = await (0, redis_1.cacheGetJson)(cacheKey);
+    if (cached && cached.tenant) {
+        if (cached.tenant?.subscription?.lastLimitWarningSentAt) {
+            cached.tenant.subscription.lastLimitWarningSentAt = new Date(cached.tenant.subscription.lastLimitWarningSentAt);
+        }
+        return {
+            tenant: cached.tenant,
+            planName: cached.planName,
+            cycleStart: new Date(cached.cycleStart),
+            cycleEnd: new Date(cached.cycleEnd),
+            limits: cached.limits,
+        };
+    }
+    const tenant = await tenant_model_1.default.findById(tenantId).lean();
     if (!tenant)
         return null;
     let maxLeads = tenant.subscription?.limits?.maxLeads ?? 500;
@@ -74,7 +98,7 @@ async function getTenantEffectiveLimits(tenantId) {
         }
     }
     const { cycleStart, cycleEnd } = getBillingCycleRange(tenant.subscription?.startDate);
-    return {
+    const result = {
         tenant,
         planName,
         cycleStart,
@@ -88,6 +112,8 @@ async function getTenantEffectiveLimits(tenantId) {
             customGoogleCalendar,
         },
     };
+    await (0, redis_1.cacheSetJson)(cacheKey, result, TENANT_LIMITS_TTL_SEC);
+    return result;
 }
 /**
  * Returns comprehensive usage statistics for the tenant in the current monthly cycle.
@@ -201,6 +227,7 @@ async function checkAndSendLeadLimitNotification(tenantId) {
             await tenant_model_1.default.findByIdAndUpdate(tenant._id, {
                 $set: { "subscription.lastLimitWarningTier": 0 },
             });
+            await invalidateTenantLimitCache(tenant._id);
         }
         // 100% Critical Alert
         if (usage.currentMonthLeads >= usage.maxLeads && currentTier < 100) {
@@ -256,6 +283,7 @@ async function checkAndSendLeadLimitNotification(tenantId) {
                     "subscription.lastLimitWarningSentAt": new Date(),
                 },
             });
+            await invalidateTenantLimitCache(tenant._id);
             return;
         }
         // 80% Warning Alert
@@ -312,6 +340,7 @@ async function checkAndSendLeadLimitNotification(tenantId) {
                     "subscription.lastLimitWarningSentAt": new Date(),
                 },
             });
+            await invalidateTenantLimitCache(tenant._id);
         }
     }
     catch (err) {

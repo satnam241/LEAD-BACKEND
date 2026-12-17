@@ -1,5 +1,22 @@
 import { Request, Response, NextFunction } from "express";
 import rateLimit from "express-rate-limit";
+import { RedisStore } from "rate-limit-redis";
+import { getRedisClient, isRedisConfigured, isRedisReady } from "../config/redis";
+
+function createLimiterStore(prefix: string): RedisStore | undefined {
+  if (!isRedisConfigured()) return undefined;
+
+  return new RedisStore({
+    prefix,
+    sendCommand: (...args: string[]) => {
+      const client = getRedisClient();
+      if (!client || !isRedisReady()) {
+        return Promise.reject(new Error("Redis client not ready"));
+      }
+      return client.call(args[0], ...args.slice(1)) as Promise<any>;
+    },
+  });
+}
 
 // ── 1. RATE LIMITERS ──────────────────────────────────────────────────────────
 
@@ -12,6 +29,8 @@ export const authLimiter = rateLimit({
   max: 30, // Max 30 attempts per IP per window
   standardHeaders: true,
   legacyHeaders: false,
+  passOnStoreError: true,
+  store: createLimiterStore("rl:auth:"),
   message: {
     success: false,
     error: "Too many authentication attempts from this IP address. Please try again in 15 minutes.",
@@ -26,6 +45,8 @@ export const publicApiLimiter = rateLimit({
   max: 120, // 120 requests per minute
   standardHeaders: true,
   legacyHeaders: false,
+  passOnStoreError: true,
+  store: createLimiterStore("rl:public:"),
   message: {
     success: false,
     error: "Rate limit exceeded. Please slow down your requests.",
@@ -41,6 +62,8 @@ export const baileysLimiter = rateLimit({
   max: 90,
   standardHeaders: true,
   legacyHeaders: false,
+  passOnStoreError: true,
+  store: createLimiterStore("rl:baileys:"),
   message: {
     success: false,
     error: "Too many status checks. Please wait a moment.",

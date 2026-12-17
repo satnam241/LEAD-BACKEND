@@ -3,39 +3,6 @@
 // // import fetch from "node-fetch";
 // // import Lead from "../models/lead.model";
 // // import { normalizePhone } from "../services/phone";
-var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    var desc = Object.getOwnPropertyDescriptor(m, k);
-    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
-      desc = { enumerable: true, get: function() { return m[k]; } };
-    }
-    Object.defineProperty(o, k2, desc);
-}) : (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    o[k2] = m[k];
-}));
-var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
-    Object.defineProperty(o, "default", { enumerable: true, value: v });
-}) : function(o, v) {
-    o["default"] = v;
-});
-var __importStar = (this && this.__importStar) || (function () {
-    var ownKeys = function(o) {
-        ownKeys = Object.getOwnPropertyNames || function (o) {
-            var ar = [];
-            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
-            return ar;
-        };
-        return ownKeys(o);
-    };
-    return function (mod) {
-        if (mod && mod.__esModule) return mod;
-        var result = {};
-        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
-        __setModuleDefault(result, mod);
-        return result;
-    };
-})();
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -453,17 +420,11 @@ Object.defineProperty(exports, "__esModule", { value: true });
 // });
 // export default router;
 const express_1 = __importDefault(require("express"));
-const lead_model_1 = __importDefault(require("../models/lead.model"));
-const fbForm_model_1 = __importDefault(require("../models/fbForm.model"));
-const phone_1 = require("../services/phone");
-const fetchWithRetry_1 = __importDefault(require("../services/fetchWithRetry"));
-const messageService_1 = require("../services/messageService");
 const dotenv_1 = __importDefault(require("dotenv"));
+const webhook_queue_1 = require("../queues/webhook.queue");
 const router = express_1.default.Router();
 dotenv_1.default.config();
 // 🔹 ENV
-const FB_VERSION = process.env.FB_GRAPH_VERSION || "v23.0";
-const PAGE_TOKEN = process.env.FB_PAGE_ACCESS_TOKEN;
 const VERIFY_TOKEN = process.env.FB_VERIFY_TOKEN;
 // 🔹 VERIFY WEBHOOK
 router.get("/facebook", (req, res) => {
@@ -503,207 +464,10 @@ router.post("/facebook", async (req, res) => {
                 const { leadgen_id, form_id } = change.value || {};
                 if (!leadgen_id)
                     continue;
-                console.log("📥 New FB Lead:", leadgen_id);
-                // ❌ Duplicate check
-                const already = await lead_model_1.default.findOne({
-                    "rawData.id": leadgen_id,
+                await (0, webhook_queue_1.enqueueFbLeadWebhook)({
+                    leadgenId: String(leadgen_id),
+                    formId: form_id ? String(form_id) : undefined,
                 });
-                if (already) {
-                    console.log("↩️ Duplicate skipped");
-                    continue;
-                }
-                // ==========================================
-                // 🔥 FETCH FORM NAME
-                // ==========================================
-                let formName = "";
-                if (form_id) {
-                    try {
-                        const formUrl = `https://graph.facebook.com/${FB_VERSION}/${form_id}?fields=name&access_token=${PAGE_TOKEN}`;
-                        const formData = await (0, fetchWithRetry_1.default)(formUrl, 3, 800);
-                        let originalName = formData?.name || "";
-                        // remove Facebook generated junk
-                        originalName = originalName
-                            .replace(/'s form created.*/i, "")
-                            .replace(/form created.*/i, "")
-                            .replace(/Messenger\s*-\s*\d+/i, "Messenger")
-                            .trim();
-                        // first 3 words only
-                        formName = originalName
-                            .split(/\s+/)
-                            .slice(0, 3)
-                            .join(" ");
-                    }
-                    catch (err) {
-                        console.error("❌ Form fetch failed:", err.message);
-                    }
-                }
-                // ==========================================
-                // 🔥 FETCH LEAD DATA
-                // ==========================================
-                const url = `https://graph.facebook.com/${FB_VERSION}/${leadgen_id}?access_token=${PAGE_TOKEN}`;
-                let leadData;
-                try {
-                    leadData = await (0, fetchWithRetry_1.default)(url, 3, 800);
-                }
-                catch (err) {
-                    console.error("❌ FB fetch failed:", err.message);
-                    continue;
-                }
-                if (!leadData?.field_data)
-                    continue;
-                // ==========================================
-                // 🔥 CONVERT FIELDS
-                // ==========================================
-                const fields = {};
-                for (const f of leadData.field_data) {
-                    const key = (f.name || "")
-                        .trim()
-                        .replace(/[^\w]/g, "_")
-                        .toLowerCase();
-                    fields[key] = f.values?.[0] ?? "";
-                }
-                // ==========================================
-                // 🔥 MESSAGE EXTRACTION
-                // ==========================================
-                const messageKeys = [
-                    "message",
-                    "description",
-                    "query",
-                    "requirement",
-                    "comment",
-                    "details",
-                ];
-                let message = null;
-                for (const key of Object.keys(fields)) {
-                    const k = key.toLowerCase();
-                    if (messageKeys.some((m) => k.includes(m))) {
-                        message = fields[key];
-                        break;
-                    }
-                }
-                // fallback
-                if (!message) {
-                    const possible = Object.values(fields).find((v) => typeof v === "string" &&
-                        v.length > 10);
-                    message =
-                        possible || "No message provided";
-                }
-                // ==========================================
-                // 🔥 CONTACT INFO
-                // ==========================================
-                const email = fields.email || null;
-                const rawPhone = fields.phone_number ||
-                    fields.phone ||
-                    null;
-                const phone = rawPhone
-                    ? (0, phone_1.normalizePhone)(rawPhone)
-                    : null;
-                // ==========================================
-                // 📋 FB FORM CHECK & AUTO-REGISTER / TENANT & PROJECT LOOKUP
-                // ==========================================
-                let matchedProjectId = null;
-                let matchedTenantId = null;
-                if (form_id) {
-                    try {
-                        let fbForm = await fbForm_model_1.default.findOne({ formId: form_id });
-                        if (fbForm) {
-                            if (fbForm.projectId)
-                                matchedProjectId = fbForm.projectId;
-                            if (fbForm.tenantId)
-                                matchedTenantId = fbForm.tenantId;
-                        }
-                        else {
-                            const Tenant = (await Promise.resolve().then(() => __importStar(require("../models/tenant.model")))).default;
-                            const matchingTenant = await Tenant.findOne({ "facebookConfig.formIds": form_id });
-                            if (matchingTenant) {
-                                matchedTenantId = matchingTenant._id;
-                            }
-                            fbForm = await fbForm_model_1.default.create({
-                                formId: form_id,
-                                tenantId: matchedTenantId,
-                                name: formName || 'Untitled Form',
-                                locale: 'en_US',
-                                status: 'ACTIVE',
-                                projectId: null,
-                                suggestedProject: null,
-                                lastSyncedAt: new Date(),
-                            });
-                            console.log(`📋 Auto-registered new FB Form for mapping: ${form_id} (${formName || 'Untitled'})`);
-                        }
-                    }
-                    catch (formErr) {
-                        console.error('⚠️ Error checking/upserting FbForm in webhook:', formErr?.message || formErr);
-                    }
-                }
-                if (!matchedTenantId) {
-                    try {
-                        const Tenant = (await Promise.resolve().then(() => __importStar(require("../models/tenant.model")))).default;
-                        const masterTenant = await Tenant.findOne({ isMaster: true });
-                        if (masterTenant)
-                            matchedTenantId = masterTenant._id;
-                    }
-                    catch { }
-                }
-                // ── Real-Time Monthly Limit Guard ──
-                if (matchedTenantId) {
-                    try {
-                        const { canTenantAddLeads, checkAndSendLeadLimitNotification } = await Promise.resolve().then(() => __importStar(require("../services/tenantLimitService")));
-                        const limitCheck = await canTenantAddLeads(matchedTenantId, 1);
-                        if (!limitCheck.allowed) {
-                            console.warn(`⚠️ [FB Webhook] Tenant ${matchedTenantId} reached monthly lead limit (${limitCheck.currentCount}/${limitCheck.maxLeads}). Ingestion paused.`);
-                            checkAndSendLeadLimitNotification(matchedTenantId).catch(console.error);
-                            res.status(200).send("EVENT_RECEIVED");
-                            return;
-                        }
-                    }
-                    catch (limErr) {
-                        console.error("⚠️ Error checking tenant limit in FB webhook:", limErr?.message || limErr);
-                    }
-                }
-                // ==========================================
-                // 🆕 ALWAYS CREATE NEW LEAD (NO DUPLICATE CHECK)
-                // ==========================================
-                const newLead = await lead_model_1.default.create({
-                    fullName: fields.full_name ||
-                        fields.name ||
-                        "Unknown",
-                    email,
-                    phone,
-                    phoneVerified: fields.phone_number_verified ===
-                        "true",
-                    message,
-                    source: "facebook",
-                    tenantId: matchedTenantId,
-                    formId: form_id,
-                    formName: formName,
-                    projectId: matchedProjectId,
-                    extraFields: fields,
-                    rawData: leadData,
-                    status: "new",
-                    receivedAt: new Date(),
-                });
-                console.log("🆕 New lead saved:", newLead._id);
-                if (matchedTenantId) {
-                    (async () => {
-                        try {
-                            const { checkAndSendLeadLimitNotification } = await Promise.resolve().then(() => __importStar(require("../services/tenantLimitService")));
-                            await checkAndSendLeadLimitNotification(matchedTenantId);
-                        }
-                        catch { }
-                    })();
-                }
-                // Auto message to new Facebook lead (non-blocking)
-                (async () => {
-                    try {
-                        await (0, messageService_1.sendMessageToLead)({
-                            leadId: newLead._id.toString(),
-                        });
-                        console.log("📩 Auto message sent to new FB lead:", String(newLead._id));
-                    }
-                    catch (err) {
-                        console.error("⚠️ Auto message failed for FB lead:", err?.message || err);
-                    }
-                })();
             }
         }
     }

@@ -5,8 +5,13 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 require("dotenv/config");
 const express_1 = __importDefault(require("express"));
+const http_1 = __importDefault(require("http"));
 const cors_1 = __importDefault(require("cors"));
 const DB_1 = require("./database/DB");
+const redis_1 = require("./config/redis");
+const workers_1 = require("./workers");
+const realtimeService_1 = require("./services/realtimeService");
+const notification_routes_1 = __importDefault(require("./routes/notification.routes"));
 //import { startAllJobs } from "./cron-jobs";
 const fbWebhook_1 = __importDefault(require("./routes/fbWebhook"));
 const whatsappWebhook_1 = __importDefault(require("./routes/whatsappWebhook"));
@@ -34,8 +39,6 @@ const plan_routes_1 = __importDefault(require("./routes/plan.routes"));
 const saasAuth_routes_1 = __importDefault(require("./routes/saasAuth.routes"));
 const tenantSettings_routes_1 = __importDefault(require("./routes/tenantSettings.routes"));
 const superAdmin_routes_1 = __importDefault(require("./routes/superAdmin.routes"));
-const admin_controller_1 = require("./controllers/admin.controller");
-const adminAuth_1 = require("./middleware/adminAuth");
 const automatedLlmTrainingService_1 = require("./services/automatedLlmTrainingService");
 const security_middleware_1 = require("./middleware/security.middleware");
 const path_1 = __importDefault(require("path"));
@@ -88,6 +91,7 @@ app.get(["/health", "/api/health"], (_req, res) => {
     res.status(200).json({
         status: "ok",
         uptime: process.uptime(),
+        redis: (0, redis_1.isRedisReady)() ? "connected" : "fallback",
         timestamp: new Date().toISOString(),
     });
 });
@@ -114,11 +118,15 @@ app.use('/api/plans', plan_routes_1.default);
 app.use('/api/saas', saasAuth_routes_1.default);
 app.use('/api/tenant', tenantSettings_routes_1.default);
 app.use('/api/super-admin', superAdmin_routes_1.default);
-app.get('/api/notifications', adminAuth_1.adminAuth, admin_controller_1.getNotifications);
+app.use('/api/notifications', notification_routes_1.default);
 // ✅ PROPER SERVER START
 const startServer = async () => {
     (0, security_middleware_1.auditSecurityConfig)();
     await (0, DB_1.connectDB)(); // DB ready hone do
+    await (0, redis_1.initRedis)(); // Redis & BullMQ connection (graceful fallback if unavailable)
+    (0, workers_1.startAllWorkers)();
+    const httpServer = http_1.default.createServer(app);
+    await (0, realtimeService_1.initRealtimeSocket)(httpServer);
     console.log("EMAIL_GOOGLE_USER:", process.env.EMAIL_GOOGLE_USER);
     console.log("EMAIL_GOOGLE_CLIENT_ID exists:", !!process.env.EMAIL_GOOGLE_CLIENT_ID);
     console.log("EMAIL_GOOGLE_REFRESH_TOKEN exists:", !!process.env.EMAIL_GOOGLE_REFRESH_TOKEN);
@@ -127,12 +135,25 @@ const startServer = async () => {
     (0, chatbotService_1.registerChatbot)();
     (0, baileysService_1.startWhatsApp)();
     (0, baileysService_1.startAllConnectedTenantSessions)().catch(err => console.error('[Baileys] Error starting tenant sessions:', err));
-    (0, followupNotifier_1.startFollowupNotifier)();
-    (0, automatedLlmTrainingService_1.startAutomatedTrainingScheduler)();
+    await (0, followupNotifier_1.startFollowupNotifier)();
+    await (0, automatedLlmTrainingService_1.startAutomatedTrainingScheduler)();
     const PORT = process.env.PORT || 4520;
-    app.listen(PORT, () => {
+    const server = httpServer.listen(PORT, () => {
         console.log(`🚀 Server running on port ${PORT}`);
     });
+    const gracefulShutdown = async (signal) => {
+        console.log(`[Server] ${signal} received — shutting down gracefully...`);
+        server.close(async () => {
+            await (0, realtimeService_1.closeRealtimeSocket)();
+            await (0, workers_1.stopAllWorkers)();
+            await (0, redis_1.closeRedis)();
+            process.exit(0);
+        });
+        // Force exit after 10s if sockets hang
+        setTimeout(() => process.exit(0), 10000).unref();
+    };
+    process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+    process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 };
 startServer();
 //# sourceMappingURL=server.js.map

@@ -4,9 +4,14 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.deleteCalendarEvent = exports.updateCalendarEvent = exports.createCalendarEvent = void 0;
+exports.resolveCalendarRefreshToken = resolveCalendarRefreshToken;
+exports.getCalendarBusySlots = getCalendarBusySlots;
+exports.checkCalendarAvailability = checkCalendarAvailability;
 const googleapis_1 = require("googleapis");
 const google_1 = require("../config/google");
 const admin_model_1 = __importDefault(require("../models/admin.model"));
+const tenant_model_1 = __importDefault(require("../models/tenant.model"));
+const mongoose_1 = __importDefault(require("mongoose"));
 const getCalendarClient = async (refreshToken) => {
     google_1.oauth2Client.setCredentials({
         refresh_token: refreshToken,
@@ -161,4 +166,78 @@ const deleteCalendarEvent = async (refreshToken, eventId) => {
     }
 };
 exports.deleteCalendarEvent = deleteCalendarEvent;
+async function resolveCalendarRefreshToken(tenantId) {
+    try {
+        if (tenantId && mongoose_1.default.Types.ObjectId.isValid(String(tenantId))) {
+            const tenant = await tenant_model_1.default.findById(tenantId).lean();
+            if (tenant?.googleConfig?.isConnected && tenant.googleConfig?.refreshToken) {
+                return tenant.googleConfig.refreshToken;
+            }
+            const tenantAdmin = await admin_model_1.default.findOne({
+                tenantId,
+                "googleCalendar.isConnected": true,
+                "googleCalendar.refreshToken": { $exists: true, $ne: "" },
+            }).lean();
+            if (tenantAdmin?.googleCalendar?.refreshToken) {
+                return tenantAdmin.googleCalendar.refreshToken;
+            }
+        }
+        const admin = await admin_model_1.default.findOne({
+            "googleCalendar.isConnected": true,
+            "googleCalendar.refreshToken": { $exists: true, $ne: "" },
+        }).lean();
+        return admin?.googleCalendar?.refreshToken || null;
+    }
+    catch {
+        return null;
+    }
+}
+async function getCalendarBusySlots(refreshToken, timeMin, timeMax) {
+    try {
+        const calendar = await getCalendarClient(refreshToken);
+        const res = await calendar.events.list({
+            calendarId: "primary",
+            timeMin: timeMin.toISOString(),
+            timeMax: timeMax.toISOString(),
+            singleEvents: true,
+            orderBy: "startTime",
+            maxResults: 50,
+        });
+        const items = res.data.items || [];
+        const busy = [];
+        for (const ev of items) {
+            if (ev.status === "cancelled" || ev.transparency === "transparent")
+                continue;
+            const startRaw = ev.start?.dateTime || ev.start?.date;
+            const endRaw = ev.end?.dateTime || ev.end?.date;
+            if (!startRaw || !endRaw)
+                continue;
+            busy.push({
+                start: new Date(startRaw),
+                end: new Date(endRaw),
+                summary: ev.summary || undefined,
+            });
+        }
+        return busy;
+    }
+    catch (err) {
+        console.warn("Google Calendar availability check warning:", err?.message || err);
+        if (isInvalidGrantError(err)) {
+            await handleInvalidGrant(refreshToken);
+        }
+        return [];
+    }
+}
+async function checkCalendarAvailability(refreshToken, slotStart, durationMins = 30) {
+    const slotEnd = new Date(slotStart.getTime() + durationMins * 60000);
+    const windowMin = new Date(slotStart.getTime() - 60 * 60000);
+    const windowMax = new Date(slotEnd.getTime() + 60 * 60000);
+    const busy = await getCalendarBusySlots(refreshToken, windowMin, windowMax);
+    for (const b of busy) {
+        if (b.start < slotEnd && b.end > slotStart) {
+            return { available: false, conflictSummary: b.summary };
+        }
+    }
+    return { available: true };
+}
 //# sourceMappingURL=googleCalendar.service.js.map

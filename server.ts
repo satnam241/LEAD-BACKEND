@@ -1,9 +1,14 @@
 import "dotenv/config"; 
 
 import express from "express";
+import http from "http";
 import cors from "cors";
 
 import { connectDB } from "./database/DB";
+import { initRedis, isRedisReady, closeRedis } from "./config/redis";
+import { startAllWorkers, stopAllWorkers } from "./workers";
+import { initRealtimeSocket, closeRealtimeSocket } from "./services/realtimeService";
+import notificationRoutes from "./routes/notification.routes";
 //import { startAllJobs } from "./cron-jobs";
 
 import fbWebhook from "./routes/fbWebhook";
@@ -32,8 +37,6 @@ import planRoutes from './routes/plan.routes';
 import saasAuthRoutes from './routes/saasAuth.routes';
 import tenantSettingsRoutes from './routes/tenantSettings.routes';
 import superAdminRoutes from './routes/superAdmin.routes';
-import { getNotifications } from "./controllers/admin.controller";
-import { adminAuth } from "./middleware/adminAuth";
 import { startAutomatedTrainingScheduler } from './services/automatedLlmTrainingService';
 import {
   noSqlSanitizer,
@@ -103,6 +106,7 @@ app.get(["/health", "/api/health"], (_req, res) => {
   res.status(200).json({
     status: "ok",
     uptime: process.uptime(),
+    redis: isRedisReady() ? "connected" : "fallback",
     timestamp: new Date().toISOString(),
   });
 });
@@ -132,12 +136,18 @@ app.use('/api/saas', saasAuthRoutes);
 app.use('/api/tenant', tenantSettingsRoutes);
 app.use('/api/super-admin', superAdminRoutes);
 
-app.get('/api/notifications', adminAuth, getNotifications);
+app.use('/api/notifications', notificationRoutes);
 
 // ✅ PROPER SERVER START
 const startServer = async () => {
   auditSecurityConfig();
   await connectDB(); // DB ready hone do
+  await initRedis(); // Redis & BullMQ connection (graceful fallback if unavailable)
+  startAllWorkers();
+
+  const httpServer = http.createServer(app);
+  await initRealtimeSocket(httpServer);
+
   console.log("EMAIL_GOOGLE_USER:", process.env.EMAIL_GOOGLE_USER);
   console.log("EMAIL_GOOGLE_CLIENT_ID exists:", !!process.env.EMAIL_GOOGLE_CLIENT_ID);
   console.log("EMAIL_GOOGLE_REFRESH_TOKEN exists:", !!process.env.EMAIL_GOOGLE_REFRESH_TOKEN);
@@ -148,13 +158,28 @@ const startServer = async () => {
   startWhatsApp();
   startAllConnectedTenantSessions().catch(err => console.error('[Baileys] Error starting tenant sessions:', err));
 
-  startFollowupNotifier();
-  startAutomatedTrainingScheduler();
+  await startFollowupNotifier();
+  await startAutomatedTrainingScheduler();
   const PORT = process.env.PORT || 4520;
 
-  app.listen(PORT, () => {
+  const server = httpServer.listen(PORT, () => {
     console.log(`🚀 Server running on port ${PORT}`);
   });
+
+  const gracefulShutdown = async (signal: string) => {
+    console.log(`[Server] ${signal} received — shutting down gracefully...`);
+    server.close(async () => {
+      await closeRealtimeSocket();
+      await stopAllWorkers();
+      await closeRedis();
+      process.exit(0);
+    });
+    // Force exit after 10s if sockets hang
+    setTimeout(() => process.exit(0), 10000).unref();
+  };
+
+  process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+  process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 };
 
 startServer();

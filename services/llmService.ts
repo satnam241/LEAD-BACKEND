@@ -1,5 +1,6 @@
 import OpenAI from 'openai';
 import axios from 'axios';
+import { getRedisClient, isRedisReady } from '../config/redis';
 
 export interface LLMMessage {
   role: 'system' | 'user' | 'assistant';
@@ -188,8 +189,10 @@ export const LLM_BASE_URL = RAW_BASE_URL.replace(/\/+$/, '').endsWith('/v1')
 
 export const LLM_MODEL = (process.env.LLM_MODEL || '/opt/llm/Llama-3.2-3B-Instruct-Q4_K_M.gguf').trim();
 
+let activeLLMRequests = 0;
+
 export function getLLMQueueLength(): number {
-  return 0;
+  return activeLLMRequests;
 }
 
 let cachedModelId: string | null = null;
@@ -251,6 +254,18 @@ export async function askLLM(
   messages: LLMMessage[],
   options?: { maxTokens?: number; temperature?: number }
 ): Promise<string> {
+  activeLLMRequests++;
+  try {
+    return await executeAskLLM(messages, options);
+  } finally {
+    activeLLMRequests = Math.max(0, activeLLMRequests - 1);
+  }
+}
+
+async function executeAskLLM(
+  messages: LLMMessage[],
+  options?: { maxTokens?: number; temperature?: number }
+): Promise<string> {
   const active = getActiveLLMClient();
   const requestedMax = options?.maxTokens || parseInt(process.env.LLM_MAX_TOKENS || '400', 10);
   const maxTokens = Math.min(Math.max(requestedMax > 0 ? requestedMax : 400, 64), 1024);
@@ -280,6 +295,17 @@ export async function askLLM(
     });
 
     for (const keyEntry of sortedPool) {
+      // Check Redis-shared cooldown across restarts/workers
+      if (isRedisReady()) {
+        try {
+          const ttl = await getRedisClient()?.ttl(`llm:gemini:cooldown:${keyEntry.index}`);
+          if (typeof ttl === 'number' && ttl > 0) {
+            keyEntry.cooldownUntil = Math.max(keyEntry.cooldownUntil, Date.now() + ttl * 1000);
+            continue;
+          }
+        } catch {}
+      }
+
       keyEntry.totalRequests++;
       keyEntry.lastUsedAt = new Date();
 
@@ -341,6 +367,9 @@ export async function askLLM(
           if (isRateLimit) {
             keyEntry.rateLimitCount++;
             keyEntry.cooldownUntil = Date.now() + 60000; // 60s cooldown
+            if (isRedisReady()) {
+              getRedisClient()?.set(`llm:gemini:cooldown:${keyEntry.index}`, '1', 'EX', 60).catch(() => {});
+            }
             console.warn(`[Gemini Pool] ⚠️ Key #${keyEntry.index + 1} (${keyEntry.maskedKey}) hit quota limit (429)! Cooldown for 60s. Auto-switching to next key...`);
             break; // Switch to next key in pool
           }
@@ -499,4 +528,137 @@ export async function askLLMSafe(
     console.error('[LLM Service] ❌ askLLM error:', err?.message || err);
     return fallbackText;
   }
+}
+
+export interface LLMToolDefinition {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, any>;
+  };
+}
+
+export type LLMToolExecutor = (name: string, args: Record<string, any>) => Promise<string>;
+
+/**
+ * Tool-calling capable LLM invocation (Gemini / OpenAI / Groq via OpenAI-compatible tools API).
+ * Falls back cleanly to standard askLLMSafe if provider is local or tool-calling is unsupported.
+ */
+export async function askLLMWithTools(
+  messages: LLMMessage[],
+  tools: LLMToolDefinition[],
+  toolExecutor: LLMToolExecutor,
+  fallbackText: string,
+  options?: { maxTokens?: number; temperature?: number; maxRounds?: number }
+): Promise<{ reply: string; toolsExecuted: string[] }> {
+  const active = getActiveLLMClient();
+  if (!tools.length || active.provider === 'local') {
+    const reply = await askLLMSafe(messages, fallbackText, options);
+    return { reply, toolsExecuted: [] };
+  }
+
+  const maxTokens = Math.min(Math.max(options?.maxTokens || 512, 128), 1024);
+  const temperature = options?.temperature !== undefined ? options.temperature : 0.25;
+  const maxRounds = options?.maxRounds || 3;
+  const toolsExecuted: string[] = [];
+
+  activeLLMRequests++;
+  try {
+    const conversation: any[] = messages.map((m) => ({ role: m.role, content: m.content }));
+
+    // Resolve client & model list (preferring Gemini key pool if present, else OpenAI/Groq)
+    const pool = getGeminiKeyPool();
+    let client: OpenAI | null = null;
+    let modelName = active.model;
+    let usedKeyEntry: GeminiKeyEntry | null = null;
+
+    if (pool.length > 0) {
+      const now = Date.now();
+      const sorted = [...pool].sort((a, b) => (a.cooldownUntil > now ? 1 : 0) - (b.cooldownUntil > now ? 1 : 0) || a.chatCount - b.chatCount);
+      for (const entry of sorted) {
+        if (entry.cooldownUntil > now) continue;
+        if (isRedisReady()) {
+          try {
+            const ttl = await getRedisClient()?.ttl(`llm:gemini:cooldown:${entry.index}`);
+            if (typeof ttl === 'number' && ttl > 0) continue;
+          } catch {}
+        }
+        usedKeyEntry = entry;
+        client = entry.client;
+        modelName = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+        break;
+      }
+    } else if (process.env.OPENAI_API_KEY?.startsWith('sk-') || process.env.GROQ_API_KEY?.trim()) {
+      client = active.client;
+    }
+
+    if (!client) {
+      const reply = await askLLMSafe(messages, fallbackText, options);
+      return { reply, toolsExecuted };
+    }
+
+    for (let round = 0; round < maxRounds; round++) {
+      const response = await client.chat.completions.create({
+        model: modelName,
+        messages: conversation,
+        tools: tools as any,
+        tool_choice: 'auto',
+        max_tokens: maxTokens,
+        temperature,
+      });
+
+      const choice = response.choices?.[0];
+      const msg = choice?.message as any;
+      if (!msg) break;
+
+      const toolCalls = msg.tool_calls;
+      if (Array.isArray(toolCalls) && toolCalls.length > 0) {
+        conversation.push({
+          role: 'assistant',
+          content: msg.content || null,
+          tool_calls: toolCalls,
+        });
+
+        for (const tc of toolCalls) {
+          const fnName = tc?.function?.name || '';
+          let fnArgs: Record<string, any> = {};
+          try {
+            fnArgs = tc?.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+          } catch {
+            fnArgs = {};
+          }
+
+          let toolOutput = '{"error":"Tool execution failed"}';
+          try {
+            toolOutput = await toolExecutor(fnName, fnArgs);
+            toolsExecuted.push(fnName);
+          } catch (toolErr: any) {
+            toolOutput = JSON.stringify({ error: toolErr?.message || 'Tool failed' });
+          }
+
+          conversation.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: toolOutput,
+          });
+        }
+        continue;
+      }
+
+      const cleaned = cleanThinkTags(msg.content || '');
+      if (cleaned && cleaned.trim()) {
+        if (usedKeyEntry) usedKeyEntry.chatCount++;
+        return { reply: cleaned, toolsExecuted };
+      }
+      break;
+    }
+  } catch (err: any) {
+    console.warn('[LLM Tools] ⚠️ Tool-calling fallback to standard askLLMSafe:', err?.message || err);
+  } finally {
+    activeLLMRequests = Math.max(0, activeLLMRequests - 1);
+  }
+
+  const reply = await askLLMSafe(messages, fallbackText, options);
+  return { reply, toolsExecuted };
 }
