@@ -340,6 +340,7 @@ const adminGetLeads = async (req, res) => {
             // legacy fields (frontend purana code ke liye)
             newLeadsCount: byStatus["new"] ?? 0,
             contactedCount: byStatus["contacted"] ?? 0,
+            interestedCount: byStatus["interested"] ?? 0,
             convertedCount: byStatus["closed"] ?? 0,
             lostCount: byStatus["lost"] ?? 0,
             // 🆕 new statuses
@@ -510,9 +511,15 @@ exports.adminDailyStats = adminDailyStats;
 const adminStatsSummary = async (req, res) => {
     try {
         const tenantFilter = (0, adminAuth_1.getTenantFilter)(req);
-        const counts = await lead_model_1.default.aggregate([
-            { $match: { isDeleted: false, ...tenantFilter } },
-            { $group: { _id: "$status", count: { $sum: 1 } } },
+        const [counts, sourceCounts] = await Promise.all([
+            lead_model_1.default.aggregate([
+                { $match: { isDeleted: false, ...tenantFilter } },
+                { $group: { _id: "$status", count: { $sum: 1 } } },
+            ]),
+            lead_model_1.default.aggregate([
+                { $match: { isDeleted: false, ...tenantFilter } },
+                { $group: { _id: "$source", count: { $sum: 1 } } },
+            ]),
         ]);
         const normalize = (s) => {
             const lower = (s || "").toLowerCase();
@@ -532,6 +539,23 @@ const adminStatsSummary = async (req, res) => {
                 return "Lost";
             return "New";
         };
+        const normalizeSource = (s) => {
+            const raw = (s || "").trim();
+            const lower = raw.toLowerCase();
+            if (!lower)
+                return "Other";
+            if (lower === "facebook" || lower === "fb" || lower === "facebook_lead_ads")
+                return "Facebook";
+            if (lower === "whatsapp" || lower === "wa" || lower.startsWith("whatsapp"))
+                return "WhatsApp";
+            if (lower === "meta ads" || lower === "meta_ads" || lower === "metaads" || lower === "meta")
+                return "Meta Ads";
+            if (lower === "manual" || lower === "admin-manual" || lower === "admin")
+                return "Manual";
+            if (lower === "import" || lower === "imported" || lower === "csv" || lower === "excel")
+                return "Imported";
+            return raw;
+        };
         const byStatus = {
             New: 0,
             Contacted: 0,
@@ -547,7 +571,18 @@ const adminStatsSummary = async (req, res) => {
             byStatus[key] = (byStatus[key] || 0) + c.count;
             total += c.count;
         }
-        res.json({ success: true, total, byStatus });
+        const bySource = {
+            Facebook: 0,
+            WhatsApp: 0,
+            "Meta Ads": 0,
+            Manual: 0,
+            Imported: 0,
+        };
+        for (const s of sourceCounts) {
+            const key = normalizeSource(s._id);
+            bySource[key] = (bySource[key] || 0) + s.count;
+        }
+        res.json({ success: true, total, byStatus, bySource });
     }
     catch (err) {
         console.error("Stats summary error:", err);

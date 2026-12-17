@@ -339,10 +339,11 @@ export const adminGetLeads = async (req: Request, res: Response) => {
       leads:          mappedLeads,
       totalLeads,
       // legacy fields (frontend purana code ke liye)
-      newLeadsCount:  byStatus["new"]         ?? 0,
-      contactedCount: byStatus["contacted"]   ?? 0,
-      convertedCount: byStatus["closed"]      ?? 0,
-      lostCount:      byStatus["lost"]        ?? 0,
+      newLeadsCount:    byStatus["new"]         ?? 0,
+      contactedCount:   byStatus["contacted"]   ?? 0,
+      interestedCount:  byStatus["interested"]  ?? 0,
+      convertedCount:   byStatus["closed"]      ?? 0,
+      lostCount:        byStatus["lost"]        ?? 0,
       // 🆕 new statuses
       negotiationCount: byStatus["negotiation"] ?? 0,
       visitorCount:     byStatus["visitor"]     ?? 0,
@@ -520,9 +521,15 @@ export const adminDailyStats = async (req: Request, res: Response) => {
 export const adminStatsSummary = async (req: Request, res: Response) => {
   try {
     const tenantFilter = getTenantFilter(req as AuthenticatedRequest);
-    const counts = await Lead.aggregate([
-      { $match: { isDeleted: false, ...tenantFilter } },
-      { $group: { _id: "$status", count: { $sum: 1 } } },
+    const [counts, sourceCounts] = await Promise.all([
+      Lead.aggregate([
+        { $match: { isDeleted: false, ...tenantFilter } },
+        { $group: { _id: "$status", count: { $sum: 1 } } },
+      ]),
+      Lead.aggregate([
+        { $match: { isDeleted: false, ...tenantFilter } },
+        { $group: { _id: "$source", count: { $sum: 1 } } },
+      ]),
     ]);
 
     const normalize = (s: string) => {
@@ -535,6 +542,18 @@ export const adminStatsSummary = async (req: Request, res: Response) => {
       if (lower === "closed" || lower === "converted") return "Closed";
       if (lower === "lost") return "Lost";
       return "New";
+    };
+
+    const normalizeSource = (s: string | null | undefined) => {
+      const raw = (s || "").trim();
+      const lower = raw.toLowerCase();
+      if (!lower) return "Other";
+      if (lower === "facebook" || lower === "fb" || lower === "facebook_lead_ads") return "Facebook";
+      if (lower === "whatsapp" || lower === "wa" || lower.startsWith("whatsapp")) return "WhatsApp";
+      if (lower === "meta ads" || lower === "meta_ads" || lower === "metaads" || lower === "meta") return "Meta Ads";
+      if (lower === "manual" || lower === "admin-manual" || lower === "admin") return "Manual";
+      if (lower === "import" || lower === "imported" || lower === "csv" || lower === "excel") return "Imported";
+      return raw;
     };
 
     const byStatus: Record<string, number> = {
@@ -554,7 +573,19 @@ export const adminStatsSummary = async (req: Request, res: Response) => {
       total += c.count;
     }
 
-    res.json({ success: true, total, byStatus });
+    const bySource: Record<string, number> = {
+      Facebook: 0,
+      WhatsApp: 0,
+      "Meta Ads": 0,
+      Manual: 0,
+      Imported: 0,
+    };
+    for (const s of sourceCounts) {
+      const key = normalizeSource(s._id);
+      bySource[key] = (bySource[key] || 0) + s.count;
+    }
+
+    res.json({ success: true, total, byStatus, bySource });
   } catch (err) {
     console.error("Stats summary error:", err);
     res.status(500).json({ success: false, error: "Server error" });
