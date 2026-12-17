@@ -312,8 +312,10 @@ async function fetchPdfBufferFromMediaUrl(rawUrl) {
                 if (resourceType !== 'raw') {
                     publicId = publicId.replace(/\.[^/.]+$/, '');
                 }
-                const signedUrl = cloudinary_1.v2.utils.private_download_url(publicId, 'pdf', {
+                const format = resourceType === 'raw' ? '' : 'pdf';
+                const signedUrl = cloudinary_1.v2.utils.private_download_url(publicId, format, {
                     resource_type: resourceType,
+                    type: 'upload',
                     expires_at: Math.floor(Date.now() / 1000) + 300,
                 });
                 const signedRes = await axios_1.default.get(signedUrl, {

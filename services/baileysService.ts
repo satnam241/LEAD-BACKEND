@@ -847,6 +847,16 @@ async function resolveMediaPayload(mediaUrl: string): Promise<Buffer | { url: st
           return Buffer.from(res.data);
         }
       } catch (httpErr: any) {
+        if (cleanUrl.includes('res.cloudinary.com') && cleanUrl.toLowerCase().includes('.pdf')) {
+          try {
+            const { fetchPdfBufferFromMediaUrl } = await import('./cloudinaryService');
+            const pdfBuf = await fetchPdfBufferFromMediaUrl(cleanUrl);
+            if (pdfBuf && pdfBuf.length > 0) {
+              console.log(`[Baileys] ✅ Fetched Cloudinary PDF via signed download (${pdfBuf.length} bytes)`);
+              return pdfBuf;
+            }
+          } catch {}
+        }
         console.warn(`[Baileys] ⚠️ Axios pre-fetch failed (${httpErr.message}). Falling back to URL payload.`);
       }
     }
