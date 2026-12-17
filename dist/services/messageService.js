@@ -76,6 +76,9 @@ const sendMessageToLead = async ({ leadId, messageType, customMessage, adminEmai
     // ✅ Update Lead tracking only when at least one channel delivered
     lead.reminderCount = (lead.reminderCount || 0) + 1;
     lead.lastReminderSent = new Date();
+    if (!lead.firstResponseAt) {
+        lead.firstResponseAt = new Date();
+    }
     lead.status = "contacted";
     await lead.save();
     // 🎓 Auto-learn from human agent manual message and append to conversation transcript

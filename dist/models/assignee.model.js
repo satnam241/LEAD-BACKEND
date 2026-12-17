@@ -37,6 +37,11 @@ const mongoose_1 = __importStar(require("mongoose"));
 const AssigneeSchema = new mongoose_1.Schema({
     tenantId: { type: mongoose_1.Schema.Types.ObjectId, ref: "Tenant", default: null, index: true },
     name: { type: String, required: true, trim: true },
+    isActive: { type: Boolean, default: true, index: true },
+    projectIds: [{ type: mongoose_1.Schema.Types.ObjectId, ref: "Project" }],
+    minBudgetLakhs: { type: Number, default: 0 },
+    maxBudgetLakhs: { type: Number, default: 0 },
+    lastAssignedAt: { type: Date, default: null },
 }, { timestamps: true });
 AssigneeSchema.index({ tenantId: 1, name: 1 }, { unique: true, collation: { locale: "en", strength: 2 } });
 exports.default = mongoose_1.default.model("Assignee", AssigneeSchema);

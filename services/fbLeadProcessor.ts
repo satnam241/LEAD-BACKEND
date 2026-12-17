@@ -3,6 +3,8 @@ import FbForm from '../models/fbForm.model';
 import { normalizePhone } from './phone';
 import fetchWithRetry from './fetchWithRetry';
 import { sendMessageToLead } from './messageService';
+import { autoAssignLead } from './leadAssignmentService';
+import { computeLeadScore } from './leadScoringService';
 
 const FB_VERSION = process.env.FB_GRAPH_VERSION || 'v23.0';
 const PAGE_TOKEN = process.env.FB_PAGE_ACCESS_TOKEN;
@@ -132,17 +134,42 @@ export async function processFacebookLeadEvent(event: FbLeadWebhookEvent): Promi
     }
   }
 
+  const budgetVal = fields.what_is_your_budget || fields.budget || null;
+  const timelineVal = fields.when_are_you_planning_to_purchase || fields.timeline || null;
+  const phoneVerified = fields.phone_number_verified === 'true';
+
+  const assignment = await autoAssignLead({
+    tenantId: matchedTenantId as any,
+    projectId: matchedProjectId as any,
+    whatIsYourBudget: budgetVal,
+  });
+
+  const initialScore = computeLeadScore({
+    status: 'new',
+    phoneVerified,
+    phone,
+    whatIsYourBudget: budgetVal,
+    whenAreYouPlanningToPurchase: timelineVal,
+  });
+
   const newLead = await Lead.create({
     fullName: fields.full_name || fields.name || 'Unknown',
     email,
     phone,
-    phoneVerified: fields.phone_number_verified === 'true',
+    phoneVerified,
+    whenAreYouPlanningToPurchase: timelineVal,
+    whatIsYourBudget: budgetVal,
     message,
     source: 'facebook',
     tenantId: matchedTenantId,
     formId,
     formName,
     projectId: matchedProjectId,
+    assignedTo: assignment.assignedTo,
+    assignedBy: assignment.assignedBy,
+    assignedAt: assignment.assignedAt,
+    leadScore: initialScore.score,
+    scoreFactors: initialScore.factors,
     extraFields: fields,
     rawData: leadData,
     status: 'new',

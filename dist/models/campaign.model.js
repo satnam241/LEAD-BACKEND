@@ -14,14 +14,15 @@ const recipientStatusSchema = new mongoose_1.Schema({
     error: String,
 }, { _id: false });
 const campaignSchema = new mongoose_1.Schema({
-    tenantId: { type: mongoose_1.Schema.Types.ObjectId, ref: "Tenant", default: null, index: true },
+    tenantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Tenant', default: null, index: true },
     name: { type: String, required: true, trim: true },
     audience: { type: String, required: true },
     template: { type: String, required: true },
     recipients: { type: Number, default: 0 },
     sent: { type: Number, default: 0 },
     failed: { type: Number, default: 0 },
-    status: { type: String, enum: ['Draft', 'Running', 'Completed', 'Failed'], default: 'Draft' },
+    status: { type: String, enum: ['Draft', 'Running', 'Paused', 'Completed', 'Failed'], default: 'Draft' },
+    pausedReason: { type: String, default: null },
     projectId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Project', default: null, index: true },
     recipientStatuses: [recipientStatusSchema],
 }, { timestamps: true });

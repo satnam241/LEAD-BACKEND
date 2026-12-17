@@ -107,6 +107,9 @@ export const scheduleFollowUp = async (req: Request, res: Response) => {
 
     const finalLead = await Lead.findById(id);
     await scheduleExactFollowUpAlert(String(id), followDate);
+    import("../services/leadScoringService").then(({ recalculateAndSaveLeadScore }) => {
+      recalculateAndSaveLeadScore(id).catch(() => {});
+    }).catch(() => {});
 
     return res.json({
       success: true,
@@ -179,8 +182,8 @@ export const listFollowUps = async (req: Request, res: Response) => {
       "followUp.active": true,
       "followUp.date": { $ne: null },
     })
-      .select("fullName phone email followUp note assignedTo assignedBy")
-      .sort({ "followUp.date": 1 });
+      .select("fullName phone email followUp note assignedTo assignedBy leadScore scoreFactors interestLevel")
+      .sort({ leadScore: -1, "followUp.date": 1 });
 
     return res.json({ success: true, data: followUps });
   } catch (err) {
@@ -249,8 +252,8 @@ export const getDueFollowUps = async (req: Request, res: Response) => {
       "followUp.active": true,
       "followUp.date": { $gte: startOfDay, $lte: endOfDay },
     })
-      .select("fullName phone email followUp note assignedTo assignedBy")
-      .sort({ "followUp.date": 1 });
+      .select("fullName phone email followUp note assignedTo assignedBy leadScore scoreFactors interestLevel")
+      .sort({ leadScore: -1, "followUp.date": 1 });
 
     return res.json({ success: true, data: due });
   } catch (err) {
@@ -271,8 +274,8 @@ export const getOverdueFollowUps = async (req: Request, res: Response) => {
       "followUp.date": { $ne: null, $lt: startOfDay },
       "followUp.overdueStatus": { $ne: "resolved" },
     })
-      .select("fullName phone email followUp note assignedTo assignedBy status createdAt")
-      .sort({ "followUp.date": 1 });
+      .select("fullName phone email followUp note assignedTo assignedBy status createdAt leadScore scoreFactors interestLevel")
+      .sort({ leadScore: -1, "followUp.date": 1 });
 
     const data = overdue.map((lead) => {
       const overdueMs = startOfDay.getTime() - new Date(lead.followUp!.date!).getTime();

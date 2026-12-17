@@ -14,6 +14,7 @@ const lead_model_1 = __importDefault(require("../models/lead.model"));
 const audienceMap_1 = require("../config/audienceMap");
 const baileysService_1 = require("./baileysService");
 const realtimeService_1 = require("./realtimeService");
+const campaignPacingService_1 = require("./campaignPacingService");
 const Lead = lead_model_1.default;
 async function resolveEligibleLeads(audience, filters, tenantFilter = {}) {
     const query = { isDeleted: { $ne: true }, ...tenantFilter };
@@ -113,9 +114,18 @@ async function processCampaignBroadcast(payload) {
     const alreadyProcessedIds = new Set((campaign.recipientStatuses || []).map((r) => String(r.leadId || '')));
     let sentCount = campaign.sent || 0;
     let failedCount = campaign.failed || 0;
+    let pausedForCap = false;
+    let pausedReasonText = null;
     for (const lead of leads) {
         if (alreadyProcessedIds.has(String(lead._id))) {
             continue; // Idempotent retry safety: skip leads already processed in an interrupted attempt
+        }
+        const pacing = await (0, campaignPacingService_1.getPacingStatus)(tenantId || null);
+        if (pacing.remainingToday <= 0) {
+            pausedForCap = true;
+            pausedReasonText = `Daily anti-ban cap reached (${pacing.sentToday}/${pacing.effectiveDailyCap}). Resume tomorrow or adjust pacing.`;
+            console.warn(`[CampaignRunner] ⏸️ Campaign ${campaignId} paused: ${pausedReasonText}`);
+            break;
         }
         const message = buildFullMessage(templateData, lead);
         let outcome;
@@ -133,10 +143,13 @@ async function processCampaignBroadcast(payload) {
             waMessageId: outcome.waMessageId,
             error: outcome.error,
         };
-        if (outcome.success)
+        if (outcome.success) {
             sentCount++;
-        else
+            await (0, campaignPacingService_1.incrementDailySentCount)(tenantId || null);
+        }
+        else {
             failedCount++;
+        }
         await campaign_model_1.default.findByIdAndUpdate(campaign._id, {
             $push: { recipientStatuses: recipientRecord },
             $inc: { sent: outcome.success ? 1 : 0, failed: outcome.success ? 0 : 1 },
@@ -154,14 +167,21 @@ async function processCampaignBroadcast(payload) {
                 await lead_model_1.default.findByIdAndUpdate(lead._id, { interestLevel: 'cold' }).catch(() => { });
             }
         }
-        // Anti-Ban Shield: Randomized delay between 2500ms and 4500ms prevents WhatsApp bulk-bot detection
-        const jitterDelay = 2500 + Math.floor(Math.random() * 2000);
+        // Anti-Ban Shield: Dynamic configurable randomized delay (widened automatically in Warm-up Mode)
+        const minMs = pacing.effectiveMinDelayMs;
+        const maxMs = Math.max(minMs, pacing.effectiveMaxDelayMs);
+        const jitterDelay = minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
         await new Promise((r) => setTimeout(r, jitterDelay));
     }
-    const finalStatus = leads.length > 0 && failedCount >= leads.length ? 'Failed' : 'Completed';
+    const finalStatus = pausedForCap
+        ? 'Paused'
+        : leads.length > 0 && failedCount >= leads.length
+            ? 'Failed'
+            : 'Completed';
     await campaign_model_1.default.findByIdAndUpdate(campaign._id, {
         $set: {
             status: finalStatus,
+            pausedReason: pausedReasonText,
             sent: sentCount,
             failed: failedCount,
         },
@@ -172,6 +192,7 @@ async function processCampaignBroadcast(payload) {
         failed: failedCount,
         total: leads.length,
         status: finalStatus,
+        pausedReason: pausedReasonText,
     });
     return { sentCount, failedCount, status: finalStatus };
 }

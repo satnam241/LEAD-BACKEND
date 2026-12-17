@@ -1109,6 +1109,15 @@ Aap hamari Advisory Team se directly *${formattedSalesPhone}* par bhi connect ka
 
       await persistLeadInterest(lead._id, 'hot', { status: 'interested' });
 
+  import('./leadScoringService').then(({ recalculateAndSaveLeadScore }) => {
+    recalculateAndSaveLeadScore(lead._id, {
+      mediaRequested: Boolean(mediaReq),
+      messageCount: (recentMessages?.length || 0) + 1,
+      callbackRequested: needsAgent || toolsExecuted.includes('schedule_followup_or_call'),
+      siteVisitBooked: toolsExecuted.includes('book_or_reschedule_site_visit') || detectedIntent === 'site_visit_confirmed',
+    }).catch(() => {});
+  }).catch(() => {});
+
       logConversationForTraining({
         leadId: lead._id,
         phone,
@@ -1365,6 +1374,15 @@ INSTRUCTION FOR AI: The FIRST message to the customer MUST ALWAYS BE IN 100% POL
   );
 
   await persistLeadInterest(lead._id, 'hot', { status: 'interested' });
+
+  import('./leadScoringService').then(({ recalculateAndSaveLeadScore }) => {
+    recalculateAndSaveLeadScore(lead._id, {
+      mediaRequested: Boolean(mediaReq),
+      messageCount: (recentMessages?.length || 0) + 1,
+      callbackRequested: needsAgent || toolsExecuted.includes('schedule_followup_or_call'),
+      siteVisitBooked: toolsExecuted.includes('book_or_reschedule_site_visit') || detectedIntent === 'site_visit_confirmed',
+    }).catch(() => {});
+  }).catch(() => {});
 
   // ── 8. LOG FOR CONTINUOUS MODEL TRAINING (llm.sharesampatti.com) ──
   logConversationForTraining({

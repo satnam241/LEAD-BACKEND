@@ -1077,6 +1077,14 @@ Aap hamari Advisory Team se directly *${formattedSalesPhone}* par bhi connect ka
                 $inc: { attemptCount: 1 },
             }, { upsert: true, new: true });
             await (0, chatbotService_1.persistLeadInterest)(lead._id, 'hot', { status: 'interested' });
+            Promise.resolve().then(() => __importStar(require('./leadScoringService'))).then(({ recalculateAndSaveLeadScore }) => {
+                recalculateAndSaveLeadScore(lead._id, {
+                    mediaRequested: Boolean(mediaReq),
+                    messageCount: (recentMessages?.length || 0) + 1,
+                    callbackRequested: needsAgent || toolsExecuted.includes('schedule_followup_or_call'),
+                    siteVisitBooked: toolsExecuted.includes('book_or_reschedule_site_visit') || detectedIntent === 'site_visit_confirmed',
+                }).catch(() => { });
+            }).catch(() => { });
             (0, aiLearningService_1.logConversationForTraining)({
                 leadId: lead._id,
                 phone,
@@ -1300,6 +1308,14 @@ INSTRUCTION FOR AI: The FIRST message to the customer MUST ALWAYS BE IN 100% POL
         $inc: { attemptCount: 1 },
     }, { upsert: true, new: true });
     await (0, chatbotService_1.persistLeadInterest)(lead._id, 'hot', { status: 'interested' });
+    Promise.resolve().then(() => __importStar(require('./leadScoringService'))).then(({ recalculateAndSaveLeadScore }) => {
+        recalculateAndSaveLeadScore(lead._id, {
+            mediaRequested: Boolean(mediaReq),
+            messageCount: (recentMessages?.length || 0) + 1,
+            callbackRequested: needsAgent || toolsExecuted.includes('schedule_followup_or_call'),
+            siteVisitBooked: toolsExecuted.includes('book_or_reschedule_site_visit') || detectedIntent === 'site_visit_confirmed',
+        }).catch(() => { });
+    }).catch(() => { });
     // ── 8. LOG FOR CONTINUOUS MODEL TRAINING (llm.sharesampatti.com) ──
     (0, aiLearningService_1.logConversationForTraining)({
         leadId: lead._id,

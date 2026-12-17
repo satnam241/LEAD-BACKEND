@@ -42,6 +42,10 @@ export interface ILead extends Document {
   note?: string | null;
   assignedTo?: string | null;   
   assignedBy?: string | null;
+  assignedAt?: Date | null;
+  firstResponseAt?: Date | null;
+  leadScore?: number;
+  scoreFactors?: string[];
   interestLevel?: "hot" | "warm" | "cold" | null;
 }
 
@@ -62,7 +66,11 @@ const LeadSchema = new Schema<ILead>(
     message: { type: String, default: "No message provided", trim: true },
     note: { type: String, default: null, trim: true },
     assignedTo: { type: String, default: null, trim: true },
-    assignedBy: { type: String, default: null, trim: true }, 
+    assignedBy: { type: String, default: null, trim: true },
+    assignedAt: { type: Date, default: null },
+    firstResponseAt: { type: Date, default: null },
+    leadScore: { type: Number, default: 0, index: true },
+    scoreFactors: { type: [String], default: [] },
     interestLevel: {
       type: String,
       default: null,

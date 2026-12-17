@@ -1,4 +1,37 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -94,6 +127,9 @@ const scheduleFollowUp = async (req, res) => {
         }
         const finalLead = await lead_model_1.default.findById(id);
         await (0, followup_queue_1.scheduleExactFollowUpAlert)(String(id), followDate);
+        Promise.resolve().then(() => __importStar(require("../services/leadScoringService"))).then(({ recalculateAndSaveLeadScore }) => {
+            recalculateAndSaveLeadScore(id).catch(() => { });
+        }).catch(() => { });
         return res.json({
             success: true,
             message: "Follow-up scheduled successfully",
@@ -159,8 +195,8 @@ const listFollowUps = async (req, res) => {
             "followUp.active": true,
             "followUp.date": { $ne: null },
         })
-            .select("fullName phone email followUp note assignedTo assignedBy")
-            .sort({ "followUp.date": 1 });
+            .select("fullName phone email followUp note assignedTo assignedBy leadScore scoreFactors interestLevel")
+            .sort({ leadScore: -1, "followUp.date": 1 });
         return res.json({ success: true, data: followUps });
     }
     catch (err) {
@@ -222,8 +258,8 @@ const getDueFollowUps = async (req, res) => {
             "followUp.active": true,
             "followUp.date": { $gte: startOfDay, $lte: endOfDay },
         })
-            .select("fullName phone email followUp note assignedTo assignedBy")
-            .sort({ "followUp.date": 1 });
+            .select("fullName phone email followUp note assignedTo assignedBy leadScore scoreFactors interestLevel")
+            .sort({ leadScore: -1, "followUp.date": 1 });
         return res.json({ success: true, data: due });
     }
     catch (err) {
@@ -243,8 +279,8 @@ const getOverdueFollowUps = async (req, res) => {
             "followUp.date": { $ne: null, $lt: startOfDay },
             "followUp.overdueStatus": { $ne: "resolved" },
         })
-            .select("fullName phone email followUp note assignedTo assignedBy status createdAt")
-            .sort({ "followUp.date": 1 });
+            .select("fullName phone email followUp note assignedTo assignedBy status createdAt leadScore scoreFactors interestLevel")
+            .sort({ leadScore: -1, "followUp.date": 1 });
         const data = overdue.map((lead) => {
             const overdueMs = startOfDay.getTime() - new Date(lead.followUp.date).getTime();
             const mins = Math.floor(overdueMs / 60000);

@@ -5,6 +5,7 @@ import LeadModel from '../models/lead.model';
 import { audienceMap } from '../config/audienceMap';
 import { sendText, sendMedia, getConnectionStatus } from './baileysService';
 import { emitToTenant } from './realtimeService';
+import { getPacingStatus, incrementDailySentCount } from './campaignPacingService';
 import type { CampaignFilters, LeadLike } from '../types/whatsapp.types';
 
 const Lead = LeadModel as unknown as Model<LeadLike>;
@@ -138,10 +139,20 @@ export async function processCampaignBroadcast(payload: CampaignBroadcastPayload
 
   let sentCount = campaign.sent || 0;
   let failedCount = campaign.failed || 0;
+  let pausedForCap = false;
+  let pausedReasonText: string | null = null;
 
   for (const lead of leads) {
     if (alreadyProcessedIds.has(String(lead._id))) {
       continue; // Idempotent retry safety: skip leads already processed in an interrupted attempt
+    }
+
+    const pacing = await getPacingStatus(tenantId || null);
+    if (pacing.remainingToday <= 0) {
+      pausedForCap = true;
+      pausedReasonText = `Daily anti-ban cap reached (${pacing.sentToday}/${pacing.effectiveDailyCap}). Resume tomorrow or adjust pacing.`;
+      console.warn(`[CampaignRunner] ⏸️ Campaign ${campaignId} paused: ${pausedReasonText}`);
+      break;
     }
 
     const message = buildFullMessage(templateData as any, lead);
@@ -161,8 +172,12 @@ export async function processCampaignBroadcast(payload: CampaignBroadcastPayload
       error: outcome.error,
     };
 
-    if (outcome.success) sentCount++;
-    else failedCount++;
+    if (outcome.success) {
+      sentCount++;
+      await incrementDailySentCount(tenantId || null);
+    } else {
+      failedCount++;
+    }
 
     await Campaign.findByIdAndUpdate(campaign._id, {
       $push: { recipientStatuses: recipientRecord },
@@ -184,15 +199,23 @@ export async function processCampaignBroadcast(payload: CampaignBroadcastPayload
       }
     }
 
-    // Anti-Ban Shield: Randomized delay between 2500ms and 4500ms prevents WhatsApp bulk-bot detection
-    const jitterDelay = 2500 + Math.floor(Math.random() * 2000);
+    // Anti-Ban Shield: Dynamic configurable randomized delay (widened automatically in Warm-up Mode)
+    const minMs = pacing.effectiveMinDelayMs;
+    const maxMs = Math.max(minMs, pacing.effectiveMaxDelayMs);
+    const jitterDelay = minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
     await new Promise((r) => setTimeout(r, jitterDelay));
   }
 
-  const finalStatus = leads.length > 0 && failedCount >= leads.length ? 'Failed' : 'Completed';
+  const finalStatus = pausedForCap
+    ? 'Paused'
+    : leads.length > 0 && failedCount >= leads.length
+    ? 'Failed'
+    : 'Completed';
+
   await Campaign.findByIdAndUpdate(campaign._id, {
     $set: {
       status: finalStatus,
+      pausedReason: pausedReasonText,
       sent: sentCount,
       failed: failedCount,
     },
@@ -204,6 +227,7 @@ export async function processCampaignBroadcast(payload: CampaignBroadcastPayload
     failed: failedCount,
     total: leads.length,
     status: finalStatus,
+    pausedReason: pausedReasonText,
   });
 
   return { sentCount, failedCount, status: finalStatus };

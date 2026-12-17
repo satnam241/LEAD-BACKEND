@@ -51,6 +51,10 @@ const LeadSchema = new mongoose_1.Schema({
     note: { type: String, default: null, trim: true },
     assignedTo: { type: String, default: null, trim: true },
     assignedBy: { type: String, default: null, trim: true },
+    assignedAt: { type: Date, default: null },
+    firstResponseAt: { type: Date, default: null },
+    leadScore: { type: Number, default: 0, index: true },
+    scoreFactors: { type: [String], default: [] },
     interestLevel: {
         type: String,
         default: null,

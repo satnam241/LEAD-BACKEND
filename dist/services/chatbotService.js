@@ -106,11 +106,17 @@ async function persistLeadInterest(leadId, candidateInterest, extraUpdates = {})
         return null;
     const currentLead = await lead_model_1.default.findById(leadId).select('interestLevel').lean();
     const finalInterest = upgradeInterest(currentLead?.interestLevel, candidateInterest);
-    return lead_model_1.default.findByIdAndUpdate(leadId, {
+    const updated = await lead_model_1.default.findByIdAndUpdate(leadId, {
         ...extraUpdates,
         interestLevel: finalInterest,
         updatedAt: new Date(),
     }, { new: true });
+    if (updated) {
+        Promise.resolve().then(() => __importStar(require('./leadScoringService'))).then(({ recalculateAndSaveLeadScore }) => {
+            recalculateAndSaveLeadScore(updated._id).catch(() => { });
+        }).catch(() => { });
+    }
+    return updated;
 }
 // Compute lead interest - anyone who chats or answers is HOT
 function calculateInterest(attemptCount, isCompleted = false, hasCampaignContext = false) {
@@ -642,6 +648,10 @@ function registerChatbot() {
                     catch { }
                 }
                 console.log(`[Chatbot][${tenantId || 'master'}] ${normPhone ? `Number ${normPhone}` : `LID ${lidJid}`} is not registered in CRM. Creating active lead...`);
+                const { autoAssignLead } = await Promise.resolve().then(() => __importStar(require('./leadAssignmentService')));
+                const { computeLeadScore } = await Promise.resolve().then(() => __importStar(require('./leadScoringService')));
+                const assignment = await autoAssignLead({ tenantId: resolvedTenantId || null });
+                const initScore = computeLeadScore({ status: 'interested', interestLevel: 'hot', phone: normPhone || null });
                 lead = await lead_model_1.default.create({
                     fullName: normPhone ? `WhatsApp Lead (${normPhone.slice(-4)})` : 'WhatsApp Lead',
                     phone: normPhone || null,
@@ -649,6 +659,11 @@ function registerChatbot() {
                     source: 'whatsapp',
                     status: 'interested',
                     interestLevel: 'hot',
+                    assignedTo: assignment.assignedTo,
+                    assignedBy: assignment.assignedBy,
+                    assignedAt: assignment.assignedAt,
+                    leadScore: initScore.score,
+                    scoreFactors: initScore.factors,
                     tenantId: resolvedTenantId ? new mongoose_1.default.Types.ObjectId(resolvedTenantId) : null,
                 });
                 if (resolvedTenantId) {

@@ -2,12 +2,14 @@ import { Request, Response } from 'express';
 import mongoose, { Model, FilterQuery } from 'mongoose';
 import Campaign from '../models/campaign.model';
 import Template from '../models/template.model';
+import ConversationState from '../models/conversationState.model';
 // ⚠️ Adjust this import to match your actual Lead model file/export.
 import LeadModel from '../models/lead.model';
 import { audienceMap } from '../config/audienceMap';
 import { getConnectionStatus } from '../services/baileysService';
 import { resolveEligibleLeads } from '../services/campaignService';
 import { enqueueCampaignBroadcast } from '../queues/campaign.queue';
+import { getPacingStatus, updateCampaignPacingConfig } from '../services/campaignPacingService';
 import { cacheGetJson, cacheSetJson, cacheDel } from '../config/redis';
 import type { CampaignFilters, LeadLike } from '../types/whatsapp.types';
 import { getTenantFilter } from '../middleware/adminAuth';
@@ -188,5 +190,138 @@ export async function createCampaign(
     });
   } catch (err) {
     res.status(500).json({ message: 'Failed to create campaign', error: (err as Error).message });
+  }
+}
+
+export async function getPacingSettings(req: Request, res: Response): Promise<void> {
+  try {
+    const tenantId = (req as any).tenantId as string | undefined;
+    const pacing = await getPacingStatus(tenantId || null);
+    res.json({ success: true, ...pacing });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to load pacing settings', error: (err as Error).message });
+  }
+}
+
+export async function updatePacingSettings(req: Request, res: Response): Promise<void> {
+  try {
+    const tenantId = (req as any).tenantId as string | undefined;
+    await updateCampaignPacingConfig(tenantId || null, req.body || {});
+    const pacing = await getPacingStatus(tenantId || null);
+    res.json({ success: true, ...pacing });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to update pacing settings', error: (err as Error).message });
+  }
+}
+
+export async function getCampaignAnalytics(req: Request, res: Response): Promise<void> {
+  try {
+    const tenantFilter = getTenantFilter(req as any);
+    const campaign = await Campaign.findOne({ _id: req.params.id, ...tenantFilter }).lean();
+    if (!campaign) {
+      res.status(404).json({ message: 'Campaign not found' });
+      return;
+    }
+
+    const recipients = campaign.recipientStatuses || [];
+    const leadIds = recipients.map((r) => r.leadId).filter(Boolean);
+
+    const sent = recipients.filter((r) => r.status === 'sent' || r.status === 'delivered' || r.status === 'read').length;
+    const delivered = recipients.filter((r) => r.status === 'delivered' || r.status === 'read').length;
+    const read = recipients.filter((r) => r.status === 'read').length;
+    const failed = recipients.filter((r) => r.status === 'failed').length;
+
+    let replied = 0;
+    let visitBooked = 0;
+
+    if (leadIds.length > 0) {
+      const [convStates, leads] = await Promise.all([
+        ConversationState.find({
+          leadId: { $in: leadIds },
+          lastMessageAt: { $gte: campaign.createdAt },
+          attemptCount: { $gt: 0 },
+        })
+          .select('leadId')
+          .lean(),
+        LeadModel.find({
+          _id: { $in: leadIds },
+          isDeleted: { $ne: true },
+        })
+          .select('status followUp')
+          .lean(),
+      ]);
+
+      replied = new Set(convStates.map((c) => String(c.leadId))).size;
+      visitBooked = leads.filter(
+        (l: any) =>
+          String(l.status || '').toLowerCase() === 'visitor' ||
+          (l.followUp?.active && /site\s*visit/i.test(String(l.followUp?.message || '')))
+      ).length;
+    }
+
+    res.json({
+      success: true,
+      campaignId: String(campaign._id),
+      name: campaign.name,
+      status: campaign.status,
+      pausedReason: campaign.pausedReason || null,
+      funnel: {
+        totalRecipients: campaign.recipients || recipients.length,
+        sent,
+        delivered,
+        read,
+        replied,
+        visitBooked,
+        failed,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to compute campaign analytics', error: (err as Error).message });
+  }
+}
+
+export async function resumeCampaign(req: Request, res: Response): Promise<void> {
+  try {
+    const tenantFilter = getTenantFilter(req as any);
+    const tenantId = (req as any).tenantId as string | undefined;
+    const campaign = await Campaign.findOne({ _id: req.params.id, ...tenantFilter });
+    if (!campaign) {
+      res.status(404).json({ message: 'Campaign not found' });
+      return;
+    }
+    if (campaign.status !== 'Paused' && campaign.status !== 'Failed') {
+      res.status(400).json({ message: `Campaign is currently "${campaign.status}" and cannot be resumed` });
+      return;
+    }
+
+    const pacing = await getPacingStatus(tenantId || null);
+    if (pacing.remainingToday <= 0) {
+      res.status(429).json({
+        message: `Daily anti-ban cap (${pacing.sentToday}/${pacing.effectiveDailyCap}) already reached today. Increase cap or resume tomorrow.`,
+      });
+      return;
+    }
+
+    const { status } = getConnectionStatus(tenantId);
+    if (status !== 'open') {
+      res.status(503).json({ message: 'WhatsApp is not connected — scan QR first.' });
+      return;
+    }
+
+    const eligibleLeads = await resolveEligibleLeads(campaign.audience, {}, tenantFilter);
+    campaign.status = 'Running';
+    campaign.pausedReason = null;
+    await campaign.save();
+
+    await enqueueCampaignBroadcast({
+      campaignId: String(campaign._id),
+      tenantId: tenantId || null,
+      templateName: campaign.template,
+      leadIds: eligibleLeads.map((l) => String(l._id)),
+    });
+
+    res.json({ success: true, campaign });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to resume campaign', error: (err as Error).message });
   }
 }

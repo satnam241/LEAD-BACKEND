@@ -99,7 +99,7 @@ export async function persistLeadInterest(
   if (!leadId) return null;
   const currentLead = await LeadModel.findById(leadId).select('interestLevel').lean();
   const finalInterest = upgradeInterest(currentLead?.interestLevel, candidateInterest);
-  return LeadModel.findByIdAndUpdate(
+  const updated = await LeadModel.findByIdAndUpdate(
     leadId,
     {
       ...extraUpdates,
@@ -108,6 +108,12 @@ export async function persistLeadInterest(
     },
     { new: true }
   );
+  if (updated) {
+    import('./leadScoringService').then(({ recalculateAndSaveLeadScore }) => {
+      recalculateAndSaveLeadScore(updated._id).catch(() => {});
+    }).catch(() => {});
+  }
+  return updated;
 }
 
 // Compute lead interest - anyone who chats or answers is HOT
@@ -729,6 +735,11 @@ export function registerChatbot(): void {
         }
 
         console.log(`[Chatbot][${tenantId || 'master'}] ${normPhone ? `Number ${normPhone}` : `LID ${lidJid}`} is not registered in CRM. Creating active lead...`);
+        const { autoAssignLead } = await import('./leadAssignmentService');
+        const { computeLeadScore } = await import('./leadScoringService');
+        const assignment = await autoAssignLead({ tenantId: resolvedTenantId || null });
+        const initScore = computeLeadScore({ status: 'interested', interestLevel: 'hot', phone: normPhone || null });
+
         lead = await LeadModel.create({
           fullName: normPhone ? `WhatsApp Lead (${normPhone.slice(-4)})` : 'WhatsApp Lead',
           phone: normPhone || null,
@@ -736,6 +747,11 @@ export function registerChatbot(): void {
           source: 'whatsapp',
           status: 'interested',
           interestLevel: 'hot',
+          assignedTo: assignment.assignedTo,
+          assignedBy: assignment.assignedBy,
+          assignedAt: assignment.assignedAt,
+          leadScore: initScore.score,
+          scoreFactors: initScore.factors,
           tenantId: resolvedTenantId ? new mongoose.Types.ObjectId(resolvedTenantId) : null,
         });
 

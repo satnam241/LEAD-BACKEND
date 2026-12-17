@@ -43,6 +43,8 @@ const fbForm_model_1 = __importDefault(require("../models/fbForm.model"));
 const phone_1 = require("./phone");
 const fetchWithRetry_1 = __importDefault(require("./fetchWithRetry"));
 const messageService_1 = require("./messageService");
+const leadAssignmentService_1 = require("./leadAssignmentService");
+const leadScoringService_1 = require("./leadScoringService");
 const FB_VERSION = process.env.FB_GRAPH_VERSION || 'v23.0';
 const PAGE_TOKEN = process.env.FB_PAGE_ACCESS_TOKEN;
 /**
@@ -159,17 +161,39 @@ async function processFacebookLeadEvent(event) {
             console.error('⚠️ Error checking tenant limit in FB webhook:', limErr?.message || limErr);
         }
     }
+    const budgetVal = fields.what_is_your_budget || fields.budget || null;
+    const timelineVal = fields.when_are_you_planning_to_purchase || fields.timeline || null;
+    const phoneVerified = fields.phone_number_verified === 'true';
+    const assignment = await (0, leadAssignmentService_1.autoAssignLead)({
+        tenantId: matchedTenantId,
+        projectId: matchedProjectId,
+        whatIsYourBudget: budgetVal,
+    });
+    const initialScore = (0, leadScoringService_1.computeLeadScore)({
+        status: 'new',
+        phoneVerified,
+        phone,
+        whatIsYourBudget: budgetVal,
+        whenAreYouPlanningToPurchase: timelineVal,
+    });
     const newLead = await lead_model_1.default.create({
         fullName: fields.full_name || fields.name || 'Unknown',
         email,
         phone,
-        phoneVerified: fields.phone_number_verified === 'true',
+        phoneVerified,
+        whenAreYouPlanningToPurchase: timelineVal,
+        whatIsYourBudget: budgetVal,
         message,
         source: 'facebook',
         tenantId: matchedTenantId,
         formId,
         formName,
         projectId: matchedProjectId,
+        assignedTo: assignment.assignedTo,
+        assignedBy: assignment.assignedBy,
+        assignedAt: assignment.assignedAt,
+        leadScore: initialScore.score,
+        scoreFactors: initialScore.factors,
         extraFields: fields,
         rawData: leadData,
         status: 'new',

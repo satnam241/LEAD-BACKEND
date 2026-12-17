@@ -8,6 +8,8 @@ const lead_model_1 = __importDefault(require("../models/lead.model"));
 const messageService_1 = require("../services/messageService");
 const adminAuth_1 = require("../middleware/adminAuth");
 const tenantLimitService_1 = require("../services/tenantLimitService");
+const leadAssignmentService_1 = require("../services/leadAssignmentService");
+const leadScoringService_1 = require("../services/leadScoringService");
 function extractFields(rawData) {
     const extracted = {
         fullName: null,
@@ -110,6 +112,28 @@ const createLeadController = async (req, res) => {
             return res.status(400).json({ error: "Lead must include at least one of: fullName, email, or phone." });
         }
         const isContacted = bodyStatus && String(bodyStatus).toLowerCase() === "contacted";
+        let finalAssignedTo = assignedTo || null;
+        let finalAssignedBy = assignedBy || null;
+        let finalAssignedAt = finalAssignedTo ? new Date() : null;
+        if (!finalAssignedTo) {
+            const autoAssigned = await (0, leadAssignmentService_1.autoAssignLead)({
+                tenantId,
+                projectId,
+                whatIsYourBudget: finalBudget,
+            });
+            finalAssignedTo = autoAssigned.assignedTo;
+            finalAssignedBy = autoAssigned.assignedBy;
+            finalAssignedAt = autoAssigned.assignedAt;
+        }
+        const initialScore = (0, leadScoringService_1.computeLeadScore)({
+            status: bodyStatus ? String(bodyStatus).toLowerCase() : "new",
+            interestLevel: finalInterest,
+            whatIsYourBudget: finalBudget,
+            whenAreYouPlanningToPurchase: finalTimeline,
+            phoneVerified: phoneVerified || false,
+            phone,
+            followUp: bodyFollowUp,
+        });
         const lead = new lead_model_1.default({
             tenantId: tenantId || null,
             projectId: projectId || null,
@@ -123,12 +147,16 @@ const createLeadController = async (req, res) => {
             source,
             status: bodyStatus ? String(bodyStatus).toLowerCase() : "new",
             contactedAt: isContacted ? new Date() : null,
+            firstResponseAt: isContacted ? new Date() : null,
             statusUpdatedAt: new Date(),
             interestLevel: finalInterest,
             followUp: bodyFollowUp || undefined,
             note: bodyNote || null,
-            assignedTo: assignedTo || null,
-            assignedBy: assignedBy || null,
+            assignedTo: finalAssignedTo,
+            assignedBy: finalAssignedBy,
+            assignedAt: finalAssignedAt,
+            leadScore: initialScore.score,
+            scoreFactors: initialScore.factors,
             extraFields: extracted.extraFields,
             rawData: { ...rawData, extractedMessage: message, extraFields: extracted.extraFields },
         });
@@ -183,6 +211,12 @@ const updateLeadController = async (req, res) => {
         const existingLead = await lead_model_1.default.findOne({ _id: id, ...tenantFilter });
         if (!existingLead)
             return res.status(404).json({ error: "Lead not found" });
+        if (updates.status && updates.status !== "new" && !existingLead.firstResponseAt) {
+            updates.firstResponseAt = new Date();
+        }
+        if (updates.assignedTo && updates.assignedTo !== existingLead.assignedTo) {
+            updates.assignedAt = new Date();
+        }
         const followUpSync = {};
         if (Object.prototype.hasOwnProperty.call(updates, "note")) {
             followUpSync["followUp.message"] = updates.note;
@@ -203,7 +237,11 @@ const updateLeadController = async (req, res) => {
                     : existingLead.rawData,
             },
         }, { new: true });
-        return res.status(200).json({ success: true, lead: updatedLead, data: updatedLead });
+        if (updatedLead) {
+            await (0, leadScoringService_1.recalculateAndSaveLeadScore)(updatedLead._id);
+        }
+        const refreshedLead = updatedLead ? await lead_model_1.default.findById(updatedLead._id).lean() : updatedLead;
+        return res.status(200).json({ success: true, lead: refreshedLead, data: refreshedLead });
     }
     catch (err) {
         console.error("💥 Error updateLeadController:", err);
@@ -338,7 +376,11 @@ const getLeadsController = async (req, res) => {
                 filters["followUp.active"] = true;
             }
         }
-        const leads = await lead_model_1.default.find(filters).sort({ createdAt: -1, receivedAt: -1 }).lean();
+        const sortMode = String(req.query.sortBy || "").toLowerCase();
+        const sortSpec = sortMode === "score"
+            ? { leadScore: -1, createdAt: -1 }
+            : { createdAt: -1, receivedAt: -1 };
+        const leads = await lead_model_1.default.find(filters).sort(sortSpec).lean();
         return res.status(200).json(leads);
     }
     catch (err) {
