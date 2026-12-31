@@ -40,13 +40,30 @@ exports.processFacebookLeadEvent = processFacebookLeadEvent;
 exports.dispatchFbAutoWelcome = dispatchFbAutoWelcome;
 const lead_model_1 = __importDefault(require("../models/lead.model"));
 const fbForm_model_1 = __importDefault(require("../models/fbForm.model"));
-const phone_1 = require("./phone");
+const fbFieldExtractor_1 = require("../utils/fbFieldExtractor");
 const fetchWithRetry_1 = __importDefault(require("./fetchWithRetry"));
 const messageService_1 = require("./messageService");
 const leadAssignmentService_1 = require("./leadAssignmentService");
 const leadScoringService_1 = require("./leadScoringService");
 const FB_VERSION = process.env.FB_GRAPH_VERSION || 'v23.0';
 const PAGE_TOKEN = process.env.FB_PAGE_ACCESS_TOKEN;
+async function fetchFormDisplayName(formId) {
+    try {
+        const formUrl = `https://graph.facebook.com/${FB_VERSION}/${formId}?fields=name&access_token=${PAGE_TOKEN}`;
+        const formData = await (0, fetchWithRetry_1.default)(formUrl, 3, 800);
+        let originalName = formData?.name || '';
+        originalName = originalName
+            .replace(/'s form created.*/i, '')
+            .replace(/form created.*/i, '')
+            .replace(/Messenger\s*-\s*\d+/i, 'Messenger')
+            .trim();
+        return originalName.split(/\s+/).slice(0, 3).join(' ');
+    }
+    catch (err) {
+        console.error('❌ Form fetch failed:', err?.message || err);
+        return '';
+    }
+}
 /**
  * Processes a single Facebook leadgen webhook event and returns the newly created leadId (or null if skipped).
  * Throws on transient Graph API errors so BullMQ can retry with exponential backoff.
@@ -61,54 +78,30 @@ async function processFacebookLeadEvent(event) {
         console.log('↩️ Duplicate skipped');
         return null;
     }
-    let formName = '';
-    if (formId) {
-        try {
-            const formUrl = `https://graph.facebook.com/${FB_VERSION}/${formId}?fields=name&access_token=${PAGE_TOKEN}`;
-            const formData = await (0, fetchWithRetry_1.default)(formUrl, 3, 800);
-            let originalName = formData?.name || '';
-            originalName = originalName
-                .replace(/'s form created.*/i, '')
-                .replace(/form created.*/i, '')
-                .replace(/Messenger\s*-\s*\d+/i, 'Messenger')
-                .trim();
-            formName = originalName.split(/\s+/).slice(0, 3).join(' ');
-        }
-        catch (err) {
-            console.error('❌ Form fetch failed:', err?.message || err);
-        }
-    }
+    let formName = formId ? await fetchFormDisplayName(formId) : '';
     const url = `https://graph.facebook.com/${FB_VERSION}/${leadgenId}?access_token=${PAGE_TOKEN}`;
     const leadData = await (0, fetchWithRetry_1.default)(url, 3, 800);
-    if (!leadData?.field_data) {
-        console.warn(`⚠️ FB lead ${leadgenId} returned without field_data, skipping.`);
+    if (!leadData || typeof leadData !== 'object') {
+        console.warn(`⚠️ FB lead ${leadgenId} returned empty response, skipping.`);
         return null;
     }
-    const fields = {};
-    for (const f of leadData.field_data) {
-        const key = (f.name || '').trim().replace(/[^\w]/g, '_').toLowerCase();
-        fields[key] = f.values?.[0] ?? '';
+    const resolvedFormId = formId || (leadData?.form_id ? String(leadData.form_id) : undefined);
+    if (!formName && resolvedFormId) {
+        formName = await fetchFormDisplayName(resolvedFormId);
     }
-    const messageKeys = ['message', 'description', 'query', 'requirement', 'comment', 'details'];
-    let message = null;
-    for (const key of Object.keys(fields)) {
-        if (messageKeys.some((m) => key.includes(m))) {
-            message = fields[key];
-            break;
-        }
+    if (!Array.isArray(leadData.field_data) || leadData.field_data.length === 0) {
+        console.warn(`⚠️ FB lead ${leadgenId} has missing/empty field_data — saving rawData anyway.`);
     }
-    if (!message) {
-        const possible = Object.values(fields).find((v) => typeof v === 'string' && v.length > 10);
-        message = possible || 'No message provided';
-    }
-    const email = fields.email || null;
-    const rawPhone = fields.phone_number || fields.phone || null;
-    const phone = rawPhone ? (0, phone_1.normalizePhone)(rawPhone) : null;
+    const extracted = (0, fbFieldExtractor_1.extractLeadFields)(leadData);
+    const fullName = extracted.fullName || 'Unknown';
+    const email = extracted.email;
+    const phone = extracted.phone;
+    const message = extracted.message || 'No message provided';
     let matchedProjectId = null;
     let matchedTenantId = null;
-    if (formId) {
+    if (resolvedFormId) {
         try {
-            let fbForm = await fbForm_model_1.default.findOne({ formId });
+            let fbForm = await fbForm_model_1.default.findOne({ formId: resolvedFormId });
             if (fbForm) {
                 if (fbForm.projectId)
                     matchedProjectId = fbForm.projectId;
@@ -117,12 +110,12 @@ async function processFacebookLeadEvent(event) {
             }
             else {
                 const Tenant = (await Promise.resolve().then(() => __importStar(require('../models/tenant.model')))).default;
-                const matchingTenant = await Tenant.findOne({ 'facebookConfig.formIds': formId });
+                const matchingTenant = await Tenant.findOne({ 'facebookConfig.formIds': resolvedFormId });
                 if (matchingTenant) {
                     matchedTenantId = matchingTenant._id;
                 }
                 fbForm = await fbForm_model_1.default.create({
-                    formId,
+                    formId: resolvedFormId,
                     tenantId: matchedTenantId,
                     name: formName || 'Untitled Form',
                     locale: 'en_US',
@@ -131,7 +124,7 @@ async function processFacebookLeadEvent(event) {
                     suggestedProject: null,
                     lastSyncedAt: new Date(),
                 });
-                console.log(`📋 Auto-registered new FB Form for mapping: ${formId} (${formName || 'Untitled'})`);
+                console.log(`📋 Auto-registered new FB Form for mapping: ${resolvedFormId} (${formName || 'Untitled'})`);
             }
         }
         catch (formErr) {
@@ -161,9 +154,9 @@ async function processFacebookLeadEvent(event) {
             console.error('⚠️ Error checking tenant limit in FB webhook:', limErr?.message || limErr);
         }
     }
-    const budgetVal = fields.what_is_your_budget || fields.budget || null;
-    const timelineVal = fields.when_are_you_planning_to_purchase || fields.timeline || null;
-    const phoneVerified = fields.phone_number_verified === 'true';
+    const budgetVal = extracted.whatIsYourBudget;
+    const timelineVal = extracted.whenAreYouPlanningToPurchase;
+    const phoneVerified = extracted.phoneVerified;
     const assignment = await (0, leadAssignmentService_1.autoAssignLead)({
         tenantId: matchedTenantId,
         projectId: matchedProjectId,
@@ -177,7 +170,7 @@ async function processFacebookLeadEvent(event) {
         whenAreYouPlanningToPurchase: timelineVal,
     });
     const newLead = await lead_model_1.default.create({
-        fullName: fields.full_name || fields.name || 'Unknown',
+        fullName,
         email,
         phone,
         phoneVerified,
@@ -186,7 +179,7 @@ async function processFacebookLeadEvent(event) {
         message,
         source: 'facebook',
         tenantId: matchedTenantId,
-        formId,
+        formId: resolvedFormId || null,
         formName,
         projectId: matchedProjectId,
         assignedTo: assignment.assignedTo,
@@ -194,7 +187,7 @@ async function processFacebookLeadEvent(event) {
         assignedAt: assignment.assignedAt,
         leadScore: initialScore.score,
         scoreFactors: initialScore.factors,
-        extraFields: fields,
+        extraFields: extracted.extraFields,
         rawData: leadData,
         status: 'new',
         receivedAt: new Date(),

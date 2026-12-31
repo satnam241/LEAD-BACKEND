@@ -6,61 +6,15 @@ import { getTenantFilter, AuthenticatedRequest } from "../middleware/adminAuth";
 import { canTenantAddLeads, checkAndSendLeadLimitNotification } from "../services/tenantLimitService";
 import { autoAssignLead } from "../services/leadAssignmentService";
 import { computeLeadScore, recalculateAndSaveLeadScore } from "../services/leadScoringService";
+import { normalizePhone } from "../services/phone";
+import { extractLeadFields } from "../utils/fbFieldExtractor";
 
 function extractFields(rawData: any) {
-  const extracted: Record<string, any> = {
-    fullName: null,
-    email: null,
-    phone: null,
-    message: null,
+  const extracted = extractLeadFields(rawData, { includeTopLevel: true });
+  return {
+    ...extracted,
     source: "facebook",
-    extraFields: {},
   };
-
-  if (!rawData) return extracted;
-
-  const messageKeys = [
-    "message",
-    "description",
-    "query",
-    "requirement",
-    "comment",
-    "details",
-    "note",
-    "feedback",
-  ];
-
-  if (Array.isArray(rawData.field_data)) {
-    for (const f of rawData.field_data) {
-      const key = (f.name || "").toLowerCase();
-      const val = f.values?.[0];
-      if (!val) continue;
-      if (key.includes("name")) extracted.fullName ||= val;
-      else if (key.includes("email")) extracted.email ||= val;
-      else if (key.includes("phone") || key.includes("mobile")) extracted.phone ||= val;
-      else if (messageKeys.some((k) => key.includes(k))) extracted.message ||= val;
-      else extracted.extraFields[key] = val;
-    }
-  }
-
-  for (const [key, val] of Object.entries(rawData)) {
-    const k = key.toLowerCase();
-    if (!val) continue;
-    if (k.includes("name")) extracted.fullName ||= val;
-    else if (k.includes("email")) extracted.email ||= val;
-    else if (k.includes("phone")) extracted.phone ||= val;
-    else if (messageKeys.some((m) => k.includes(m))) extracted.message ||= val;
-    else extracted.extraFields[k] = val;
-  }
-
-  if (!extracted.message) {
-    const possibleMessage = Object.values(rawData).find(
-      (v) => typeof v === "string" && v.length > 10
-    );
-    if (possibleMessage) extracted.message = possibleMessage;
-  }
-
-  return extracted;
 }
 
 // ── Create Lead ───────────────────────────────────────────────────────────────
@@ -105,7 +59,9 @@ export const createLeadController = async (req: AuthenticatedRequest, res: Respo
     const extracted = extractFields(rawData || {});
     const fullName = bodyFullName || extracted.fullName || "Unknown User";
     const email = bodyEmail || extracted.email || null;
-    const phone = bodyPhone || extracted.phone || null;
+    const rawPhone = bodyPhone || extracted.phone || null;
+    const phone = rawPhone ? normalizePhone(rawPhone) || String(rawPhone).trim() : null;
+    const finalPhoneVerified = phoneVerified ?? extracted.phoneVerified ?? false;
 
     const message =
       bodyMessage ||
@@ -115,11 +71,13 @@ export const createLeadController = async (req: AuthenticatedRequest, res: Respo
 
     const finalBudget =
       whatIsYourBudget ||
+      extracted.whatIsYourBudget ||
       extracted.extraFields?.["what_is_your_budget_"] ||
       null;
 
     const finalTimeline =
       whenAreYouPlanningToPurchase ||
+      extracted.whenAreYouPlanningToPurchase ||
       extracted.extraFields?.["when_are_you_planning_to_purchase_"] ||
       null;
 
@@ -157,7 +115,7 @@ export const createLeadController = async (req: AuthenticatedRequest, res: Respo
       interestLevel: finalInterest,
       whatIsYourBudget: finalBudget,
       whenAreYouPlanningToPurchase: finalTimeline,
-      phoneVerified: phoneVerified || false,
+      phoneVerified: finalPhoneVerified,
       phone,
       followUp: bodyFollowUp,
     });
@@ -168,7 +126,7 @@ export const createLeadController = async (req: AuthenticatedRequest, res: Respo
       fullName,
       email,
       phone,
-      phoneVerified: phoneVerified || false,
+      phoneVerified: finalPhoneVerified,
       whenAreYouPlanningToPurchase: finalTimeline,
       whatIsYourBudget: finalBudget,
       message,

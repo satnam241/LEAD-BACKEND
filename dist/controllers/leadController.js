@@ -10,66 +10,14 @@ const adminAuth_1 = require("../middleware/adminAuth");
 const tenantLimitService_1 = require("../services/tenantLimitService");
 const leadAssignmentService_1 = require("../services/leadAssignmentService");
 const leadScoringService_1 = require("../services/leadScoringService");
+const phone_1 = require("../services/phone");
+const fbFieldExtractor_1 = require("../utils/fbFieldExtractor");
 function extractFields(rawData) {
-    const extracted = {
-        fullName: null,
-        email: null,
-        phone: null,
-        message: null,
+    const extracted = (0, fbFieldExtractor_1.extractLeadFields)(rawData, { includeTopLevel: true });
+    return {
+        ...extracted,
         source: "facebook",
-        extraFields: {},
     };
-    if (!rawData)
-        return extracted;
-    const messageKeys = [
-        "message",
-        "description",
-        "query",
-        "requirement",
-        "comment",
-        "details",
-        "note",
-        "feedback",
-    ];
-    if (Array.isArray(rawData.field_data)) {
-        for (const f of rawData.field_data) {
-            const key = (f.name || "").toLowerCase();
-            const val = f.values?.[0];
-            if (!val)
-                continue;
-            if (key.includes("name"))
-                extracted.fullName || (extracted.fullName = val);
-            else if (key.includes("email"))
-                extracted.email || (extracted.email = val);
-            else if (key.includes("phone") || key.includes("mobile"))
-                extracted.phone || (extracted.phone = val);
-            else if (messageKeys.some((k) => key.includes(k)))
-                extracted.message || (extracted.message = val);
-            else
-                extracted.extraFields[key] = val;
-        }
-    }
-    for (const [key, val] of Object.entries(rawData)) {
-        const k = key.toLowerCase();
-        if (!val)
-            continue;
-        if (k.includes("name"))
-            extracted.fullName || (extracted.fullName = val);
-        else if (k.includes("email"))
-            extracted.email || (extracted.email = val);
-        else if (k.includes("phone"))
-            extracted.phone || (extracted.phone = val);
-        else if (messageKeys.some((m) => k.includes(m)))
-            extracted.message || (extracted.message = val);
-        else
-            extracted.extraFields[k] = val;
-    }
-    if (!extracted.message) {
-        const possibleMessage = Object.values(rawData).find((v) => typeof v === "string" && v.length > 10);
-        if (possibleMessage)
-            extracted.message = possibleMessage;
-    }
-    return extracted;
 }
 // ── Create Lead ───────────────────────────────────────────────────────────────
 const createLeadController = async (req, res) => {
@@ -92,15 +40,19 @@ const createLeadController = async (req, res) => {
         const extracted = extractFields(rawData || {});
         const fullName = bodyFullName || extracted.fullName || "Unknown User";
         const email = bodyEmail || extracted.email || null;
-        const phone = bodyPhone || extracted.phone || null;
+        const rawPhone = bodyPhone || extracted.phone || null;
+        const phone = rawPhone ? (0, phone_1.normalizePhone)(rawPhone) || String(rawPhone).trim() : null;
+        const finalPhoneVerified = phoneVerified ?? extracted.phoneVerified ?? false;
         const message = bodyMessage ||
             extracted.message ||
             rawData?.message ||
             "No message provided";
         const finalBudget = whatIsYourBudget ||
+            extracted.whatIsYourBudget ||
             extracted.extraFields?.["what_is_your_budget_"] ||
             null;
         const finalTimeline = whenAreYouPlanningToPurchase ||
+            extracted.whenAreYouPlanningToPurchase ||
             extracted.extraFields?.["when_are_you_planning_to_purchase_"] ||
             null;
         const source = bodySource || extracted.source || "import";
@@ -130,7 +82,7 @@ const createLeadController = async (req, res) => {
             interestLevel: finalInterest,
             whatIsYourBudget: finalBudget,
             whenAreYouPlanningToPurchase: finalTimeline,
-            phoneVerified: phoneVerified || false,
+            phoneVerified: finalPhoneVerified,
             phone,
             followUp: bodyFollowUp,
         });
@@ -140,7 +92,7 @@ const createLeadController = async (req, res) => {
             fullName,
             email,
             phone,
-            phoneVerified: phoneVerified || false,
+            phoneVerified: finalPhoneVerified,
             whenAreYouPlanningToPurchase: finalTimeline,
             whatIsYourBudget: finalBudget,
             message,
